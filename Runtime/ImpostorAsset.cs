@@ -27,11 +27,8 @@ namespace Farcard
         [Tooltip("Strip edges of every view: eight strips, 4 + 4 bits each.")]
         public Texture2D stripTexture;
 
-        [Tooltip("Card cut into eight strips that follow the silhouette.")]
-        public Mesh stripMesh;
-
-        [Tooltip("Uncut card with two triangles, for objects that cover only a few pixels.")]
-        public Mesh quadMesh;
+        [Tooltip("Card cut into eight strips. The second Mesh LOD is the whole card, for objects that cover few pixels.")]
+        public Mesh mesh;
 
         public Material material;
     }

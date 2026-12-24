@@ -151,7 +151,7 @@ namespace Farcard.Editor.Tests
 
         static Object[] Parts(ImpostorAsset asset) => new Object[]
         {
-            asset.albedoAtlas, asset.surfaceAtlas, asset.stripTexture, asset.stripMesh, asset.quadMesh, asset.material,
+            asset.albedoAtlas, asset.surfaceAtlas, asset.stripTexture, asset.mesh, asset.material,
         };
 
         static string[] Ids(ImpostorAsset asset)

@@ -206,7 +206,7 @@ namespace Farcard.Editor
             child.transform.SetParent(target.transform, false);
             GameObjectUtility.SetStaticEditorFlags(child, GameObjectUtility.GetStaticEditorFlags(target));
 
-            child.AddComponent<MeshFilter>().sharedMesh = asset.stripMesh;
+            child.AddComponent<MeshFilter>().sharedMesh = asset.mesh;
             var renderer = child.AddComponent<MeshRenderer>();
             renderer.sharedMaterial = asset.material;
             renderer.motionVectorGenerationMode = MotionVectorGenerationMode.Camera;

@@ -36,7 +36,7 @@ namespace Farcard.Editor
         public override bool HasPreviewGUI()
         {
             var asset = (ImpostorAsset)target;
-            return asset.stripMesh != null && asset.material != null;
+            return asset.mesh != null && asset.material != null;
         }
 
         public override void OnPreviewSettings()
@@ -83,7 +83,7 @@ namespace Farcard.Editor
                 material.DisableKeyword(StripsKeyword);
 
             // Far enough for the strips to be used, see StripBuilder.MinViewerDistance.
-            Bounds bounds = asset.stripMesh.bounds;
+            Bounds bounds = asset.mesh.bounds;
             float radius = bounds.extents.magnitude;
             float distance = radius * (StripBuilder.MinViewerDistance + 3f);
             Quaternion rotation = Quaternion.Euler(orbit.y, orbit.x, 0f);
@@ -97,7 +97,7 @@ namespace Farcard.Editor
             preview.ambientColor = new Color(0.35f, 0.35f, 0.35f);
 
             preview.BeginPreview(rect, background);
-            preview.DrawMesh(asset.stripMesh, Matrix4x4.identity, material, 0);
+            preview.DrawMesh(asset.mesh, Matrix4x4.identity, material, 0);
 
             // The placeholder drawn while a shader compiles would ignore the card layout.
             bool async = ShaderUtil.allowAsyncCompilation;

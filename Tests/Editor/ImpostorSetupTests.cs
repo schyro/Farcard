@@ -23,7 +23,7 @@ namespace Farcard.Editor.Tests
         public void TearDown()
         {
             Object.DestroyImmediate(target);
-            Object.DestroyImmediate(asset.stripMesh);
+            Object.DestroyImmediate(asset.mesh);
             Object.DestroyImmediate(asset.material);
             Object.DestroyImmediate(asset);
         }
@@ -123,7 +123,7 @@ namespace Farcard.Editor.Tests
         {
             Transform child = target.transform.Find(ImpostorSetup.ChildName);
             Assert.That(child != null, Is.True);
-            Assert.That(child.GetComponent<MeshFilter>().sharedMesh, Is.SameAs(asset.stripMesh));
+            Assert.That(child.GetComponent<MeshFilter>().sharedMesh, Is.SameAs(asset.mesh));
             Assert.That(level.renderers, Is.EqualTo(new Renderer[] { child.GetComponent<MeshRenderer>() }));
         }
 

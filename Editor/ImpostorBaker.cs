@@ -41,6 +41,10 @@ namespace Farcard.Editor
         const float FoliageNormalLength = 0.82f;
         const float SolidNormalLength = 0.95f;
 
+        // Diagonal of the bounds, in pixels, below which one card is drawn instead of the strips. For small
+        // objects the pixels that strips save cost less than their vertices. Measured on an RTX 4050 Laptop.
+        const float WholeCardSize = 120f;
+
         // URP leaves these on after rendering a camera; they change what the G-buffer pass writes.
         static readonly string[] DisabledKeywords =
         {
@@ -116,8 +120,7 @@ namespace Farcard.Editor
             asset.albedoAtlas = CreateAtlas("Albedo", levels, true);
             asset.surfaceAtlas = CreateAtlas("Surface", levels, false);
             asset.stripTexture = CreateStripTexture(strips, settings.grid);
-            asset.stripMesh = CreateCard("Strips", shape, StripBuilder.StripCount);
-            asset.quadMesh = CreateCard("Quad", shape, 0);
+            asset.mesh = CreateCard(shape);
             asset.material = CreateMaterial(asset, shape, average, mipCount);
 
             return Save(asset, existing, assetPath);
@@ -140,8 +143,7 @@ namespace Farcard.Editor
             existing.albedoAtlas = Store(asset.albedoAtlas, existing != asset ? existing.albedoAtlas : null, existing);
             existing.surfaceAtlas = Store(asset.surfaceAtlas, existing != asset ? existing.surfaceAtlas : null, existing);
             existing.stripTexture = Store(asset.stripTexture, existing != asset ? existing.stripTexture : null, existing);
-            existing.stripMesh = Store(asset.stripMesh, existing != asset ? existing.stripMesh : null, existing);
-            existing.quadMesh = Store(asset.quadMesh, existing != asset ? existing.quadMesh : null, existing);
+            existing.mesh = Store(asset.mesh, existing != asset ? existing.mesh : null, existing);
 
             asset.material.SetTexture("_AlbedoAtlas", existing.albedoAtlas);
             asset.material.SetTexture("_SurfaceAtlas", existing.surfaceAtlas);
@@ -192,8 +194,6 @@ namespace Farcard.Editor
             return renderers;
         }
 
-        /// <summary>Stable id of the object. Unmodified instances share the id of their prefab.</summary>
-        internal static string SourceId(GameObject source)
         // CommandBuffer.DrawMesh draws all Mesh LODs of a submesh on top of each other, so meshes that have
         // them are drawn through a copy of their most detailed level.
         static List<Mesh> ReplaceMeshLods(List<Part> parts)
@@ -250,6 +250,8 @@ namespace Farcard.Editor
             return renderer.sharedMaterial != null && renderer.sharedMaterial.shader.name == ShaderName;
         }
 
+        /// <summary>Stable id of the object. Unmodified instances share the id of their prefab.</summary>
+        internal static string SourceId(GameObject source)
         {
             if (PrefabUtility.IsAnyPrefabInstanceRoot(source) && !PrefabUtility.HasPrefabInstanceAnyOverrides(source, false))
                 source = PrefabUtility.GetCorrespondingObjectFromSource(source);
@@ -545,15 +547,16 @@ namespace Farcard.Editor
             return texture;
         }
 
+        // Eight strips, with the whole card as a second Mesh LOD.
         // x: side, y: bottom or top of the strip, z: strip index or -1 for the whole card.
-        static Mesh CreateCard(string name, Shape shape, int strips)
+        static Mesh CreateCard(Shape shape)
         {
-            int quads = Mathf.Max(strips, 1);
+            const int quads = StripBuilder.StripCount + 1;
             var vertices = new Vector3[quads * 4];
             var triangles = new int[quads * 6];
             for (int i = 0; i < quads; i++)
             {
-                float strip = strips == 0 ? -1f : i;
+                float strip = i < StripBuilder.StripCount ? i : -1f;
                 int v = i * 4, t = i * 6;
                 vertices[v] = new Vector3(0, 0, strip);
                 vertices[v + 1] = new Vector3(0, 1, strip);
@@ -563,7 +566,13 @@ namespace Farcard.Editor
                 (triangles[t + 3], triangles[t + 4], triangles[t + 5]) = (v, v + 2, v + 3);
             }
 
-            var mesh = new Mesh { name = name, vertices = vertices, triangles = triangles };
+            var mesh = new Mesh { name = "Card", vertices = vertices, triangles = triangles, lodCount = 2 };
+            mesh.SetLods(new[]
+            {
+                new MeshLodRange { indexStart = 0, indexCount = StripBuilder.StripCount * 6 },
+                new MeshLodRange { indexStart = StripBuilder.StripCount * 6, indexCount = 6 },
+            }, 0);
+            mesh.lodSelectionCurve = new Mesh.LodSelectionCurve(1f, 1f + Mathf.Log(WholeCardSize, 2f));
             mesh.bounds = new Bounds(shape.center,
                 new Vector3(shape.cylinderRadius, shape.cylinderHalfHeight, shape.cylinderRadius) * 2f);
             mesh.UploadMeshData(true);
