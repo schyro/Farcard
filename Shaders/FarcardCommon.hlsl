@@ -9,6 +9,7 @@
 
 TEXTURE2D(_AlbedoAtlas);    SAMPLER(sampler_AlbedoAtlas);
 TEXTURE2D(_SurfaceAtlas);   SAMPLER(sampler_SurfaceAtlas);
+Texture2D<float4> _StripTexture;
 
 CBUFFER_START(UnityPerMaterial)
     float4 _Center;
@@ -29,7 +30,7 @@ CBUFFER_END
 
 struct Attributes
 {
-    float3 corner : POSITION;   // card corners, -1 to 1
+    float3 corner : POSITION;   // side, bottom or top (0 or 1), strip index or -1 for the whole card
     UNITY_VERTEX_INPUT_INSTANCE_ID
 };
 
@@ -41,7 +42,7 @@ struct Varyings
     float2 texel : TEXCOORD1;                       // card position in tile texels, for mip selection
     nointerpolation float4 viewerOS : TEXCOORD2;    // xyz: viewer position, or direction when w is 0
     nointerpolation float4 cells : TEXCOORD3;       // first and second view
-    nointerpolation float4 weights : TEXCOORD4;     // blend weights
+    nointerpolation float4 weights : TEXCOORD4;     // blend weights, strip index
     nointerpolation float2 lastCell : TEXCOORD5;
     UNITY_VERTEX_INPUT_INSTANCE_ID
     UNITY_VERTEX_OUTPUT_STEREO
@@ -95,37 +96,122 @@ void ViewBasis(float3 d, out float3 right, out float3 up)
 
 // ---- Vertex
 
+// Half size of the card seen from d. The bounding cylinder always fits. Must match StripBuilder.cs.
+float2 CardHalfSize(float3 d)
+{
+    float2 halfSize = float2(_Cylinder.x, _Cylinder.x * abs(d.y) + _Cylinder.y * length(d.xz));
+    return halfSize * (1.0 + 4.0 / _Grid.y);
+}
+
+// Eight strips of one view, one byte each.
+uint2 LoadStrips(float2 cell)
+{
+    uint4 pairs = (uint4)(_StripTexture.Load(int3(cell, 0)) * 65535.0 + 0.5);
+    return pairs.xz | pairs.yw << 16;
+}
+
+// Merges the strips of the three blended views: 4 x (first column | last column << 4) per component.
+float2 MergedStrip(uint2 a, uint2 b, uint2 c, uint strip)
+{
+    uint shift = (strip & 3) * 8;
+    uint3 bits = strip < 4 ? uint3(a.x, b.x, c.x) : uint3(a.y, b.y, c.y);
+    bits >>= shift;
+    uint3 first = bits & 15, last = (bits >> 4) & 15;
+    return float2(min(first.x, min(first.y, first.z)), max(last.x, max(last.y, last.z)) + 1.0) / 8.0 - 1.0;
+}
+
+// Corner of the card in units of its half size.
+//   shrink: smallest scale perspective gives to a point behind the card
+//   sag:    how far points move vertically because the viewer is below the lowest baked view, in half heights
+//   pixel:  one screen pixel in half sizes
+float2 CardCorner(float3 corner, uint2 a, uint2 b, uint2 c, float shrink, float sag, float2 pixel)
+{
+    if (corner.z < 0.0)
+        return corner.xy * 2.0 - 1.0;
+
+    float bottom = corner.z / 4.0 - 1.0;
+    float top = bottom + 0.25;
+
+    // Rows of the silhouette that perspective or the lower viewer can bring into this strip.
+    float from = min(bottom, bottom / shrink) - sag - pixel.y;
+    float to = max(top, top / shrink) + sag + pixel.y;
+
+    float2 range = float2(1.0, -1.0);
+    [loop]
+    for (uint i = 0; i < 8; i++)
+    {
+        float rowBottom = i / 4.0 - 1.0;
+        if (rowBottom < to && rowBottom + 0.25 > from)
+        {
+            float2 strip = MergedStrip(a, b, c, i);
+            if (strip.x < strip.y)
+                range = float2(min(range.x, strip.x), max(range.y, strip.y));
+        }
+    }
+    if (range.x > range.y)
+        return 0.0;
+
+    // Perspective pulls edges towards the center: only an edge on the far side has to follow.
+    range.x = min(range.x, range.x * shrink) - pixel.x;
+    range.y = max(range.y, range.y * shrink) + pixel.x;
+
+    // Neighbouring strips overlap by a fraction of a pixel so that rounding cannot open a gap.
+    float2 rows = float2(bottom, top) + float2(-0.05, 0.05) * pixel.y;
+    return clamp(float2(corner.x < 0.5 ? range.x : range.y, corner.y < 0.5 ? rows.x : rows.y), -1.0, 1.0);
+}
+
 // viewer: position relative to the object center (w = 1) or direction towards the viewer (w = 0), object space
-Varyings BuildCard(Attributes input, float4 viewer)
+// pixelAngle: size of a pixel at distance 1, or its size when the viewer is a direction
+Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
 {
     Varyings o = (Varyings)0;
     UNITY_TRANSFER_INSTANCE_ID(input, o);
 
-    float3 d = normalize(viewer.xyz);
-    float horizontal = length(d.xz);
-    float front = min(_Cylinder.x * horizontal + _Cylinder.y * abs(d.y), _Extent.z);
+    float viewerDistance = length(viewer.xyz);
+    float3 d = viewer.xyz / viewerDistance;
+    float reach = min(_Cylinder.x * length(d.xz) + _Cylinder.y * abs(d.y), _Extent.z);
+    float front = reach;
+    float shrink = 1.0;
+    float pixel = pixelAngle;
     if (viewer.w > 0.5)
-        front = min(front, length(viewer.xyz) * 0.95);
-
-    // Seen from d, the bounding cylinder fits this rectangle. Perspective only shrinks it,
-    // because everything lies behind the card.
-    float2 halfSize = float2(_Cylinder.x, _Cylinder.x * abs(d.y) + _Cylinder.y * horizontal);
-    halfSize *= 1.0 + 2.0 / _Grid.y;
-
-    float3 right, up;
-    ViewBasis(d, right, up);
-    float2 card = input.corner.xy * halfSize;
-    o.cardOS = d * front + right * card.x + up * card.y;
-    o.texel = card / (2.0 * _Extent.xy) * _Grid.y;
-    o.viewerOS = viewer;
+    {
+        front = min(front, viewerDistance * 0.95);
+        shrink = (viewerDistance - front) / (viewerDistance + reach);
+        pixel *= viewerDistance - front;
+    }
 
     float2 g = OctahedralEncode(d) * (_Grid.x - 1.0);
     float2 cell = min(floor(g), _Grid.x - 2.0);
     float2 f = g - cell;
     o.cells = float4(cell, cell + (f.x > f.y ? float2(1, 0) : float2(0, 1)));
     o.lastCell = cell + 1.0;
-    o.weights = float4(1.0 - max(f.x, f.y), abs(f.x - f.y), min(f.x, f.y), 0.0);
+    o.weights = float4(1.0 - max(f.x, f.y), abs(f.x - f.y), min(f.x, f.y), input.corner.z);
+
+    // A half sphere has no views from below. The side views are used there, and tilting them
+    // moves points up or down by their depth.
+    float2 halfSize = CardHalfSize(d);
+    float sag = _Grid.w < 0.5 && d.y < 0.0 ? (_Cylinder.x * -d.y + _Cylinder.y * (1.0 - length(d.xz))) / halfSize.y : 0.0;
+
+    float2 card = CardCorner(input.corner,
+        LoadStrips(o.cells.xy), LoadStrips(o.cells.zw), LoadStrips(o.lastCell),
+        shrink, sag, pixel / halfSize) * halfSize;
+
+    // Perspective only shrinks the silhouette on the card, because everything lies behind it.
+    float3 right, up;
+    ViewBasis(d, right, up);
+    o.cardOS = d * front + right * card.x + up * card.y;
+    o.texel = card / (2.0 * _Extent.xy) * _Grid.y;
+    o.viewerOS = viewer;
     return o;
+}
+
+// Size of a pixel at distance 1 in object space, or its size for an orthographic camera.
+float CameraPixelAngle()
+{
+    float pixel = 2.0 / (abs(UNITY_MATRIX_P._m11) * _ScreenParams.y);
+    if (IsPerspectiveProjection())
+        return pixel;   // distances and sizes scale together
+    return pixel * length(TransformWorldToObjectDir(UNITY_MATRIX_V._m10_m11_m12, false));
 }
 
 float4 CameraViewer()
@@ -144,7 +230,7 @@ float3 CardToWorld(float3 positionOS)
 Varyings CardVertex(Attributes input)
 {
     UNITY_SETUP_INSTANCE_ID(input);
-    Varyings o = BuildCard(input, CameraViewer());
+    Varyings o = BuildCard(input, CameraViewer(), CameraPixelAngle());
     UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
     o.positionCS = TransformWorldToHClip(CardToWorld(o.cardOS));
     return o;

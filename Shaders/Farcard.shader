@@ -4,6 +4,7 @@ Shader "Farcard/Impostor"
     {
         [NoScaleOffset] _AlbedoAtlas ("Albedo Atlas", 2D) = "white" {}
         [NoScaleOffset] _SurfaceAtlas ("Surface Atlas", 2D) = "gray" {}
+        [NoScaleOffset] _StripTexture ("Strips", 2D) = "black" {}
         _Cutoff ("Coverage Cutoff", Range(0.05, 0.95)) = 0.5
         _Metallic ("Metallic", Range(0, 1)) = 0
         [HideInInspector] _Center ("Center", Vector) = (0, 0, 0, 0)
@@ -152,7 +153,7 @@ Shader "Farcard/Impostor"
                 #else
                     float4 viewer = float4(TransformWorldToObjectDir(_LightDirection), 0.0);
                 #endif
-                Varyings o = BuildCard(input, viewer);
+                Varyings o = BuildCard(input, viewer, 0.0);
                 o.positionCS = ApplyShadowClamping(TransformWorldToHClip(CardToWorld(o.cardOS)));
                 return o;
             }

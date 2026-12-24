@@ -72,8 +72,9 @@ namespace Farcard.Editor
                 throw new ArgumentException("The grid must be at least 2 and the tile size a multiple of 32.");
             if (settings.grid * settings.tileSize > SystemInfo.maxTextureSize)
                 throw new ArgumentException($"A {settings.grid * settings.tileSize} px atlas is larger than this GPU supports.");
-            if (AssetDatabase.LoadMainAssetAtPath(assetPath) != null)
-                throw new InvalidOperationException($"'{assetPath}' already exists.");
+            var existing = AssetDatabase.LoadMainAssetAtPath(assetPath) as ImpostorAsset;
+            if (existing == null && File.Exists(assetPath))
+                throw new InvalidOperationException($"'{assetPath}' exists and is not a Farcard impostor.");
 
             List<Part> parts = CollectParts(source);
             Shape shape = Measure(parts, settings);
@@ -81,6 +82,16 @@ namespace Farcard.Editor
 
             int size = settings.grid * settings.tileSize;
             int mipCount = AtlasMips.MipCount(settings.tileSize, size);
+            uint[] strips = StripBuilder.Build(albedo, surface, new StripBuilder.Input
+            {
+                grid = settings.grid,
+                tileSize = settings.tileSize,
+                fullSphere = settings.fullSphere,
+                halfTile = shape.halfTile,
+                radius = shape.radius,
+                cylinderRadius = shape.cylinderRadius,
+                cylinderHalfHeight = shape.cylinderHalfHeight,
+            });
             AtlasMips.Level[] levels = AtlasMips.Build(albedo, surface, size, mipCount, Cutoff);
 
             var asset = ScriptableObject.CreateInstance<ImpostorAsset>();
@@ -89,17 +100,55 @@ namespace Farcard.Editor
             asset.fullSphere = settings.fullSphere;
             asset.albedoAtlas = CreateAtlas("Albedo", levels, true);
             asset.surfaceAtlas = CreateAtlas("Surface", levels, false);
-            asset.mesh = CreateCard(shape);
+            asset.stripTexture = CreateStripTexture(strips, settings.grid);
+            asset.stripMesh = CreateCard("Strips", shape, StripBuilder.StripCount);
+            asset.quadMesh = CreateCard("Quad", shape, 0);
             asset.material = CreateMaterial(asset, shape, metallic, mipCount);
 
-            Directory.CreateDirectory(Path.GetDirectoryName(assetPath));
-            AssetDatabase.CreateAsset(asset, assetPath);
-            AssetDatabase.AddObjectToAsset(asset.albedoAtlas, asset);
-            AssetDatabase.AddObjectToAsset(asset.surfaceAtlas, asset);
-            AssetDatabase.AddObjectToAsset(asset.mesh, asset);
-            AssetDatabase.AddObjectToAsset(asset.material, asset);
-            AssetDatabase.SaveAssetIfDirty(asset);
-            return asset;
+            return Save(asset, existing, assetPath);
+        }
+
+        // An existing impostor keeps its file and object ids, so scenes and prefabs that use it stay linked.
+        static ImpostorAsset Save(ImpostorAsset asset, ImpostorAsset existing, string assetPath)
+        {
+            if (existing == null)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(assetPath));
+                AssetDatabase.CreateAsset(asset, assetPath);
+                existing = asset;
+            }
+
+            existing.grid = asset.grid;
+            existing.tileSize = asset.tileSize;
+            existing.fullSphere = asset.fullSphere;
+            existing.albedoAtlas = Store(asset.albedoAtlas, existing != asset ? existing.albedoAtlas : null, existing);
+            existing.surfaceAtlas = Store(asset.surfaceAtlas, existing != asset ? existing.surfaceAtlas : null, existing);
+            existing.stripTexture = Store(asset.stripTexture, existing != asset ? existing.stripTexture : null, existing);
+            existing.stripMesh = Store(asset.stripMesh, existing != asset ? existing.stripMesh : null, existing);
+            existing.quadMesh = Store(asset.quadMesh, existing != asset ? existing.quadMesh : null, existing);
+
+            asset.material.SetTexture("_AlbedoAtlas", existing.albedoAtlas);
+            asset.material.SetTexture("_SurfaceAtlas", existing.surfaceAtlas);
+            asset.material.SetTexture("_StripTexture", existing.stripTexture);
+            existing.material = Store(asset.material, existing != asset ? existing.material : null, existing);
+
+            EditorUtility.SetDirty(existing);
+            AssetDatabase.SaveAssetIfDirty(existing);
+            if (existing != asset)
+                UnityEngine.Object.DestroyImmediate(asset);
+            return existing;
+        }
+
+        static T Store<T>(T baked, T stored, ImpostorAsset owner) where T : UnityEngine.Object
+        {
+            if (stored == null)
+            {
+                AssetDatabase.AddObjectToAsset(baked, owner);
+                return baked;
+            }
+            EditorUtility.CopySerialized(baked, stored);
+            UnityEngine.Object.DestroyImmediate(baked);
+            return stored;
         }
 
         static List<Part> CollectParts(GameObject source)
@@ -378,14 +427,39 @@ namespace Farcard.Editor
             return pixels;
         }
 
-        static Mesh CreateCard(Shape shape)
+        static Texture2D CreateStripTexture(uint[] strips, int grid)
         {
-            var mesh = new Mesh
+            // Two strips per channel. Unity has no sampled textures with integer formats of this size.
+            var texture = new Texture2D(grid, grid, GraphicsFormat.R16G16B16A16_UNorm, TextureCreationFlags.None)
             {
-                name = "Card",
-                vertices = new[] { new Vector3(-1, -1), new Vector3(-1, 1), new Vector3(1, 1), new Vector3(1, -1) },
-                triangles = new[] { 0, 1, 2, 0, 2, 3 },
+                name = "Strips",
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp,
             };
+            texture.SetPixelData(strips, 0);
+            texture.Apply(false, true);
+            return texture;
+        }
+
+        // x: side, y: bottom or top of the strip, z: strip index or -1 for the whole card.
+        static Mesh CreateCard(string name, Shape shape, int strips)
+        {
+            int quads = Mathf.Max(strips, 1);
+            var vertices = new Vector3[quads * 4];
+            var triangles = new int[quads * 6];
+            for (int i = 0; i < quads; i++)
+            {
+                float strip = strips == 0 ? -1f : i;
+                int v = i * 4, t = i * 6;
+                vertices[v] = new Vector3(0, 0, strip);
+                vertices[v + 1] = new Vector3(0, 1, strip);
+                vertices[v + 2] = new Vector3(1, 1, strip);
+                vertices[v + 3] = new Vector3(1, 0, strip);
+                (triangles[t], triangles[t + 1], triangles[t + 2]) = (v, v + 1, v + 2);
+                (triangles[t + 3], triangles[t + 4], triangles[t + 5]) = (v, v + 2, v + 3);
+            }
+
+            var mesh = new Mesh { name = name, vertices = vertices, triangles = triangles };
             mesh.bounds = new Bounds(shape.center, Vector3.one * (shape.radius * 2f));
             mesh.UploadMeshData(true);
             return mesh;
@@ -396,6 +470,7 @@ namespace Farcard.Editor
             var material = new Material(Shader.Find(ShaderName)) { name = "Impostor", enableInstancing = true };
             material.SetTexture("_AlbedoAtlas", asset.albedoAtlas);
             material.SetTexture("_SurfaceAtlas", asset.surfaceAtlas);
+            material.SetTexture("_StripTexture", asset.stripTexture);
             material.SetVector("_Center", shape.center);
             material.SetVector("_Extent", new Vector4(shape.halfTile.x, shape.halfTile.y, shape.radius, 0f));
             material.SetVector("_Cylinder", new Vector4(shape.cylinderRadius, shape.cylinderHalfHeight, 0f, 0f));
