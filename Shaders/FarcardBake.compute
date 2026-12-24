@@ -1,0 +1,70 @@
+#pragma kernel Resolve
+
+// Averages one supersampled G-buffer view into its tile of the atlases.
+// Normals are stored in the image plane of the view; the third axis is rebuilt at runtime.
+
+Texture2D<float4> _GBuffer0;    // albedo, material flags
+Texture2D<float4> _GBuffer1;    // reflectivity or specular, occlusion
+Texture2D<float4> _GBuffer2;    // object-space normal, smoothness
+Texture2D<float> _ViewDepth;
+
+RWTexture2D<float4> _Albedo;    // linear albedo, coverage
+RWTexture2D<float4> _Surface;   // normal xy, depth, smoothness
+RWTexture2D<float> _Metallic;
+
+int2 _TileOffset;
+int _TileSize;
+int _SuperSample;
+int _ReversedZ;
+float3 _ViewRight, _ViewUp, _ViewDirection;
+
+#define FLAG_SPECULAR_SETUP 8
+
+[numthreads(8, 8, 1)]
+void Resolve(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint)_TileSize))
+        return;
+
+    float3 albedo = 0, normal = 0;
+    float smoothness = 0, depth = 0, metallic = 0, count = 0;
+
+    for (int y = 0; y < _SuperSample; y++)
+    {
+        for (int x = 0; x < _SuperSample; x++)
+        {
+            int3 p = int3(id.xy * _SuperSample + int2(x, y), 0);
+            float d = _ViewDepth.Load(p);
+            d = _ReversedZ ? d : 1.0 - d;       // 1 = nearest to the viewer
+            if (d <= 0.0)
+                continue;
+
+            float4 g0 = _GBuffer0.Load(p);
+            float4 g1 = _GBuffer1.Load(p);
+            float4 g2 = _GBuffer2.Load(p);
+            bool specularSetup = ((uint)(g0.a * 255.0 + 0.5) & FLAG_SPECULAR_SETUP) != 0;
+
+            albedo += g0.rgb;
+            normal += g2.xyz;
+            smoothness += g2.a;
+            depth += d;
+            metallic += specularSetup ? 0.0 : saturate((g1.r - 0.04) / 0.96);
+            count += 1;
+        }
+    }
+
+    uint2 target = id.xy + _TileOffset;
+    if (count == 0)
+    {
+        _Albedo[target] = 0;
+        _Surface[target] = 0;
+        _Metallic[target] = 0;
+        return;
+    }
+
+    float3 n = float3(dot(normal, _ViewRight), dot(normal, _ViewUp), max(dot(normal, _ViewDirection), 0.0));
+    n /= max(length(n), 1e-5);
+    _Albedo[target] = float4(albedo / count, count / (_SuperSample * _SuperSample));
+    _Surface[target] = float4(n.xy, depth / count, smoothness / count);
+    _Metallic[target] = metallic / count;
+}

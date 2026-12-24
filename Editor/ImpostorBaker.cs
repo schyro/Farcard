@@ -1,0 +1,408 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Unity.Collections;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+
+namespace Farcard.Editor
+{
+    [Serializable]
+    public struct BakeSettings
+    {
+        [Tooltip("Views along one side of the atlas.")]
+        public int grid;
+
+        [Tooltip("Size of one view in pixels. Must be a multiple of 32.")]
+        public int tileSize;
+
+        [Tooltip("Samples per pixel along each axis while baking.")]
+        public int superSample;
+
+        [Tooltip("Also bake views from below, for objects seen from underneath.")]
+        public bool fullSphere;
+
+        public static BakeSettings Default => new BakeSettings { grid = 12, tileSize = 160, superSample = 4 };
+    }
+
+    /// <summary>
+    /// Renders an object from many directions with the G-buffer pass of its own materials, so any
+    /// shader that supports deferred rendering can be baked.
+    /// </summary>
+    public static class ImpostorBaker
+    {
+        const string ComputePath = "Packages/com.schyro.farcard/Shaders/FarcardBake.compute";
+        const string ShaderName = "Farcard/Impostor";
+        const float Cutoff = 0.5f;
+
+        // URP leaves these on after rendering a camera; they change what the G-buffer pass writes.
+        static readonly string[] DisabledKeywords =
+        {
+            "_GBUFFER_NORMALS_OCT", "_RENDER_PASS_ENABLED", "_CLUSTER_LIGHT_LOOP", "_SCREEN_SPACE_IRRADIANCE",
+            "_DBUFFER_MRT1", "_DBUFFER_MRT2", "_DBUFFER_MRT3", "LOD_FADE_CROSSFADE", "PROBE_VOLUMES_L1",
+            "PROBE_VOLUMES_L2", "_WRITE_RENDERING_LAYERS",
+        };
+
+        struct Part
+        {
+            public Mesh mesh;
+            public int submesh;
+            public Material material;
+            public int pass;
+            public Matrix4x4 matrix;
+        }
+
+        struct Shape
+        {
+            public Vector3 center;
+            public float radius;            // bounding sphere
+            public float cylinderRadius;
+            public float cylinderHalfHeight;
+            public Vector2 halfTile;        // half size of a view in object units
+        }
+
+        /// <summary>Bakes the object and writes the result to an asset file. Object space is the source's root.</summary>
+        public static ImpostorAsset Bake(GameObject source, BakeSettings settings, string assetPath)
+        {
+            if (source == null)
+                throw new ArgumentNullException(nameof(source));
+            if (settings.grid < 2 || settings.superSample < 1 || settings.tileSize < 32 || settings.tileSize % 32 != 0)
+                throw new ArgumentException("The grid must be at least 2 and the tile size a multiple of 32.");
+            if (settings.grid * settings.tileSize > SystemInfo.maxTextureSize)
+                throw new ArgumentException($"A {settings.grid * settings.tileSize} px atlas is larger than this GPU supports.");
+            if (AssetDatabase.LoadMainAssetAtPath(assetPath) != null)
+                throw new InvalidOperationException($"'{assetPath}' already exists.");
+
+            List<Part> parts = CollectParts(source);
+            Shape shape = Measure(parts, settings);
+            RenderAtlases(parts, shape, settings, out Vector4[] albedo, out Vector4[] surface, out float metallic);
+
+            int size = settings.grid * settings.tileSize;
+            int mipCount = AtlasMips.MipCount(settings.tileSize, size);
+            AtlasMips.Level[] levels = AtlasMips.Build(albedo, surface, size, mipCount, Cutoff);
+
+            var asset = ScriptableObject.CreateInstance<ImpostorAsset>();
+            asset.grid = settings.grid;
+            asset.tileSize = settings.tileSize;
+            asset.fullSphere = settings.fullSphere;
+            asset.albedoAtlas = CreateAtlas("Albedo", levels, true);
+            asset.surfaceAtlas = CreateAtlas("Surface", levels, false);
+            asset.mesh = CreateCard(shape);
+            asset.material = CreateMaterial(asset, shape, metallic, mipCount);
+
+            Directory.CreateDirectory(Path.GetDirectoryName(assetPath));
+            AssetDatabase.CreateAsset(asset, assetPath);
+            AssetDatabase.AddObjectToAsset(asset.albedoAtlas, asset);
+            AssetDatabase.AddObjectToAsset(asset.surfaceAtlas, asset);
+            AssetDatabase.AddObjectToAsset(asset.mesh, asset);
+            AssetDatabase.AddObjectToAsset(asset.material, asset);
+            AssetDatabase.SaveAssetIfDirty(asset);
+            return asset;
+        }
+
+        static List<Part> CollectParts(GameObject source)
+        {
+            Renderer[] renderers = source.GetComponentsInChildren<Renderer>();
+            var group = source.GetComponentInChildren<LODGroup>();
+            if (group != null && group.lodCount > 0)
+                renderers = group.GetLODs()[0].renderers;
+
+            var parts = new List<Part>();
+            Matrix4x4 toRoot = source.transform.worldToLocalMatrix;
+            foreach (Renderer renderer in renderers)
+            {
+                if (renderer is not MeshRenderer || !renderer.TryGetComponent(out MeshFilter filter) || filter.sharedMesh == null)
+                    continue;
+
+                Material[] materials = renderer.sharedMaterials;
+                if (materials.Length == 0)
+                    continue;
+                for (int i = 0; i < filter.sharedMesh.subMeshCount; i++)
+                {
+                    Material material = materials[Mathf.Min(i, materials.Length - 1)];
+                    if (material == null)
+                        continue;
+                    parts.Add(new Part
+                    {
+                        mesh = filter.sharedMesh,
+                        submesh = i,
+                        material = material,
+                        pass = FindGBufferPass(material),
+                        matrix = toRoot * renderer.transform.localToWorldMatrix,
+                    });
+                }
+            }
+
+            if (parts.Count == 0)
+                throw new InvalidOperationException($"'{source.name}' has no mesh renderers to bake.");
+            return parts;
+        }
+
+        static int FindGBufferPass(Material material)
+        {
+            var lightMode = new ShaderTagId("LightMode");
+            for (int i = 0; i < material.passCount; i++)
+                if (material.shader.FindPassTagValue(i, lightMode).name == "UniversalGBuffer")
+                    return i;
+            throw new NotSupportedException(
+                $"Material '{material.name}' uses '{material.shader.name}', which has no UniversalGBuffer pass and cannot be baked.");
+        }
+
+        static Shape Measure(List<Part> parts, BakeSettings settings)
+        {
+            var points = new List<Vector3>();
+            foreach (Part part in parts)
+            {
+                using Mesh.MeshDataArray data = MeshUtility.AcquireReadOnlyMeshData(part.mesh);
+                using var vertices = new NativeArray<Vector3>(data[0].vertexCount, Allocator.Temp);
+                data[0].GetVertices(vertices);
+                foreach (Vector3 vertex in vertices)
+                    points.Add(part.matrix.MultiplyPoint3x4(vertex));
+            }
+
+            var bounds = new Bounds(points[0], Vector3.zero);
+            foreach (Vector3 point in points)
+                bounds.Encapsulate(point);
+
+            var shape = new Shape { center = bounds.center, cylinderHalfHeight = bounds.extents.y };
+            foreach (Vector3 point in points)
+            {
+                Vector3 p = point - shape.center;
+                shape.radius = Mathf.Max(shape.radius, p.magnitude);
+                shape.cylinderRadius = Mathf.Max(shape.cylinderRadius, new Vector2(p.x, p.z).magnitude);
+            }
+
+            // The small margin keeps the outermost geometry off the tile border and the far plane.
+            shape.radius = Mathf.Max(shape.radius * 1.01f, 1e-4f);
+            for (int y = 0; y < settings.grid; y++)
+            {
+                for (int x = 0; x < settings.grid; x++)
+                {
+                    Vector3 direction = OctahedralMapping.ViewDirection(x, y, settings.grid, settings.fullSphere);
+                    OctahedralMapping.ViewBasis(direction, out Vector3 right, out Vector3 up);
+                    foreach (Vector3 point in points)
+                    {
+                        Vector3 p = point - shape.center;
+                        shape.halfTile.x = Mathf.Max(shape.halfTile.x, Mathf.Abs(Vector3.Dot(p, right)));
+                        shape.halfTile.y = Mathf.Max(shape.halfTile.y, Mathf.Abs(Vector3.Dot(p, up)));
+                    }
+                }
+            }
+            shape.halfTile = Vector2.Max(shape.halfTile * (1f + 4f / settings.tileSize), Vector2.one * 1e-4f);
+            return shape;
+        }
+
+        static void RenderAtlases(List<Part> parts, Shape shape, BakeSettings settings,
+            out Vector4[] albedo, out Vector4[] surface, out float metallic)
+        {
+            var compute = AssetDatabase.LoadAssetAtPath<ComputeShader>(ComputePath);
+            int size = settings.grid * settings.tileSize;
+            int viewSize = settings.tileSize * settings.superSample;
+
+            var targets = new RenderTexture[4];
+            for (int i = 0; i < targets.Length; i++)
+                targets[i] = CreateTarget(viewSize, GraphicsFormat.R16G16B16A16_SFloat, false);
+            var depth = new RenderTexture(viewSize, viewSize, GraphicsFormat.None, GraphicsFormat.D32_SFloat);
+            depth.Create();
+            RenderTexture albedoTarget = CreateTarget(size, GraphicsFormat.R32G32B32A32_SFloat, true);
+            RenderTexture surfaceTarget = CreateTarget(size, GraphicsFormat.R32G32B32A32_SFloat, true);
+            RenderTexture metallicTarget = CreateTarget(size, GraphicsFormat.R32_SFloat, true);
+
+            var enabledKeywords = new List<string>();
+            foreach (string keyword in DisabledKeywords)
+                if (Shader.IsKeywordEnabled(keyword))
+                    enabledKeywords.Add(keyword);
+
+            using var cmd = new CommandBuffer { name = "Farcard Bake" };
+            try
+            {
+                foreach (string keyword in enabledKeywords)
+                    Shader.DisableKeyword(keyword);
+
+                var colors = new RenderTargetIdentifier[4];
+                for (int i = 0; i < 4; i++)
+                    colors[i] = targets[i];
+
+                Matrix4x4 projection = Matrix4x4.Ortho(-shape.halfTile.x, shape.halfTile.x,
+                    -shape.halfTile.y, shape.halfTile.y, shape.radius, shape.radius * 3f);
+
+                for (int y = 0; y < settings.grid; y++)
+                {
+                    for (int x = 0; x < settings.grid; x++)
+                    {
+                        Vector3 direction = OctahedralMapping.ViewDirection(x, y, settings.grid, settings.fullSphere);
+                        OctahedralMapping.ViewBasis(direction, out Vector3 right, out Vector3 up);
+                        Vector3 eye = shape.center + direction * (shape.radius * 2f);
+
+                        ShaderUtil.SetAsyncCompilation(cmd, false);
+                        cmd.SetRenderTarget(colors, depth);
+                        cmd.ClearRenderTarget(true, true, Color.clear, 1f);
+                        cmd.SetViewProjectionMatrices(ViewMatrix(eye, right, up, direction), projection);
+                        cmd.SetGlobalVector("_WorldSpaceCameraPos", eye);
+                        foreach (Part part in parts)
+                            cmd.DrawMesh(part.mesh, part.matrix, part.material, part.submesh, part.pass);
+
+                        cmd.SetComputeTextureParam(compute, 0, "_GBuffer0", targets[0]);
+                        cmd.SetComputeTextureParam(compute, 0, "_GBuffer1", targets[1]);
+                        cmd.SetComputeTextureParam(compute, 0, "_GBuffer2", targets[2]);
+                        cmd.SetComputeTextureParam(compute, 0, "_ViewDepth", depth, 0, RenderTextureSubElement.Depth);
+                        cmd.SetComputeTextureParam(compute, 0, "_Albedo", albedoTarget);
+                        cmd.SetComputeTextureParam(compute, 0, "_Surface", surfaceTarget);
+                        cmd.SetComputeTextureParam(compute, 0, "_Metallic", metallicTarget);
+                        cmd.SetComputeIntParams(compute, "_TileOffset", x * settings.tileSize, y * settings.tileSize);
+                        cmd.SetComputeIntParam(compute, "_TileSize", settings.tileSize);
+                        cmd.SetComputeIntParam(compute, "_SuperSample", settings.superSample);
+                        cmd.SetComputeIntParam(compute, "_ReversedZ", SystemInfo.usesReversedZBuffer ? 1 : 0);
+                        cmd.SetComputeVectorParam(compute, "_ViewRight", right);
+                        cmd.SetComputeVectorParam(compute, "_ViewUp", up);
+                        cmd.SetComputeVectorParam(compute, "_ViewDirection", direction);
+                        int groups = (settings.tileSize + 7) / 8;
+                        cmd.DispatchCompute(compute, 0, groups, groups, 1);
+
+                        ShaderUtil.RestoreAsyncCompilation(cmd);
+
+                        // One submission per view keeps heavy meshes from hitting the driver timeout.
+                        Graphics.ExecuteCommandBuffer(cmd);
+                        cmd.Clear();
+                    }
+                }
+
+                albedo = ReadBack<Vector4>(albedoTarget);
+                surface = ReadBack<Vector4>(surfaceTarget);
+                metallic = WeightedAverage(ReadBack<float>(metallicTarget), albedo);
+            }
+            finally
+            {
+                foreach (string keyword in enabledKeywords)
+                    Shader.EnableKeyword(keyword);
+                foreach (RenderTexture target in targets)
+                    Release(target);
+                Release(depth);
+                Release(albedoTarget);
+                Release(surfaceTarget);
+                Release(metallicTarget);
+            }
+        }
+
+        static Matrix4x4 ViewMatrix(Vector3 eye, Vector3 right, Vector3 up, Vector3 back)
+        {
+            var view = Matrix4x4.identity;
+            view.SetRow(0, new Vector4(right.x, right.y, right.z, -Vector3.Dot(right, eye)));
+            view.SetRow(1, new Vector4(up.x, up.y, up.z, -Vector3.Dot(up, eye)));
+            view.SetRow(2, new Vector4(back.x, back.y, back.z, -Vector3.Dot(back, eye)));
+            return view;
+        }
+
+        static RenderTexture CreateTarget(int size, GraphicsFormat format, bool randomWrite)
+        {
+            var target = new RenderTexture(size, size, format, GraphicsFormat.None) { enableRandomWrite = randomWrite };
+            target.Create();
+            return target;
+        }
+
+        static void Release(RenderTexture target)
+        {
+            target.Release();
+            UnityEngine.Object.DestroyImmediate(target);
+        }
+
+        static T[] ReadBack<T>(RenderTexture target) where T : struct
+        {
+            AsyncGPUReadbackRequest request = AsyncGPUReadback.Request(target, 0);
+            request.WaitForCompletion();
+            if (request.hasError)
+                throw new InvalidOperationException("Reading the baked views back from the GPU failed.");
+            return request.GetData<T>().ToArray();
+        }
+
+        static float WeightedAverage(float[] values, Vector4[] coverage)
+        {
+            double sum = 0, weight = 0;
+            for (int i = 0; i < values.Length; i++)
+            {
+                sum += values[i] * coverage[i].w;
+                weight += coverage[i].w;
+            }
+            if (weight <= 0)
+                throw new InvalidOperationException("Every baked view is empty.");
+            return (float)(sum / weight);
+        }
+
+        static Texture2D CreateAtlas(string name, AtlasMips.Level[] levels, bool isAlbedo)
+        {
+            int size = levels[0].size;
+            var format = isAlbedo ? GraphicsFormat.RGBA_BC7_SRGB : GraphicsFormat.RGBA_BC7_UNorm;
+            var atlas = new Texture2D(size, size, format, levels.Length, TextureCreationFlags.MipChain)
+            {
+                name = name,
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Trilinear,
+            };
+
+            // Unity refuses to compress a mip chain whose size is not a power of two, so every level
+            // is compressed on its own.
+            for (int mip = 0; mip < levels.Length; mip++)
+            {
+                AtlasMips.Level level = levels[mip];
+                var texture = new Texture2D(level.size, level.size, TextureFormat.RGBA32, false, !isAlbedo);
+                texture.SetPixels32(isAlbedo ? EncodeAlbedo(level.albedo) : EncodeSurface(level.surface));
+                texture.Apply(false);
+                EditorUtility.CompressTexture(texture, TextureFormat.BC7, TextureCompressionQuality.Normal);
+                atlas.SetPixelData(texture.GetRawTextureData<byte>(), mip);
+                UnityEngine.Object.DestroyImmediate(texture);
+            }
+
+            atlas.Apply(false, true);
+            return atlas;
+        }
+
+        static Color32[] EncodeAlbedo(Vector4[] source)
+        {
+            var pixels = new Color32[source.Length];
+            for (int i = 0; i < source.Length; i++)
+            {
+                Color color = new Color(Mathf.Clamp01(source[i].x), Mathf.Clamp01(source[i].y), Mathf.Clamp01(source[i].z)).gamma;
+                color.a = source[i].w;
+                pixels[i] = color;
+            }
+            return pixels;
+        }
+
+        static Color32[] EncodeSurface(Vector4[] source)
+        {
+            var pixels = new Color32[source.Length];
+            for (int i = 0; i < source.Length; i++)
+                pixels[i] = new Color(source[i].x * 0.5f + 0.5f, source[i].y * 0.5f + 0.5f, source[i].z, source[i].w);
+            return pixels;
+        }
+
+        static Mesh CreateCard(Shape shape)
+        {
+            var mesh = new Mesh
+            {
+                name = "Card",
+                vertices = new[] { new Vector3(-1, -1), new Vector3(-1, 1), new Vector3(1, 1), new Vector3(1, -1) },
+                triangles = new[] { 0, 1, 2, 0, 2, 3 },
+            };
+            mesh.bounds = new Bounds(shape.center, Vector3.one * (shape.radius * 2f));
+            mesh.UploadMeshData(true);
+            return mesh;
+        }
+
+        static Material CreateMaterial(ImpostorAsset asset, Shape shape, float metallic, int mipCount)
+        {
+            var material = new Material(Shader.Find(ShaderName)) { name = "Impostor", enableInstancing = true };
+            material.SetTexture("_AlbedoAtlas", asset.albedoAtlas);
+            material.SetTexture("_SurfaceAtlas", asset.surfaceAtlas);
+            material.SetVector("_Center", shape.center);
+            material.SetVector("_Extent", new Vector4(shape.halfTile.x, shape.halfTile.y, shape.radius, 0f));
+            material.SetVector("_Cylinder", new Vector4(shape.cylinderRadius, shape.cylinderHalfHeight, 0f, 0f));
+            material.SetVector("_Grid", new Vector4(asset.grid, asset.tileSize, mipCount - 1, asset.fullSphere ? 1f : 0f));
+            material.SetFloat("_Metallic", metallic);
+            material.SetFloat("_Cutoff", Cutoff);
+            return material;
+        }
+    }
+}
