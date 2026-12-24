@@ -9,10 +9,13 @@ namespace Farcard.Editor.Tests
     {
         GameObject target;
         ImpostorAsset asset;
+        int undoGroup;
 
         [SetUp]
         public void SetUp()
         {
+            Undo.IncrementCurrentGroup();
+            undoGroup = Undo.GetCurrentGroup();
             target = GameObject.CreatePrimitive(PrimitiveType.Cube);
             asset = ScriptableObject.CreateInstance<ImpostorAsset>();
             asset.mesh = new Mesh();
@@ -22,6 +25,8 @@ namespace Farcard.Editor.Tests
         [TearDown]
         public void TearDown()
         {
+            // The test runner undoes what is left on the stack, which would bring the target back into the open scene.
+            Undo.RevertAllDownToGroup(undoGroup);
             Object.DestroyImmediate(target);
             Object.DestroyImmediate(asset.mesh);
             Object.DestroyImmediate(asset.material);
