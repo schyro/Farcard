@@ -88,7 +88,9 @@ namespace Farcard.Editor
             Shape shape = Measure(parts, settings);
             Vector4[] albedo, surface;
             Vector2 average;
-            List<Mesh> copies = ReplaceMeshLods(parts);
+            var copies = new List<UnityEngine.Object>();
+            copies.AddRange(ReplaceMeshLods(parts));
+            copies.AddRange(ReplaceSimpleMaterials(parts));
             try
             {
                 RenderAtlases(parts, shape, settings, out albedo, out surface, out average);
@@ -210,6 +212,32 @@ namespace Farcard.Editor
                 parts[i] = part;
             }
             return new List<Mesh>(copies.Values);
+        }
+
+        // Simple Lit without a specular color writes full smoothness, which it never uses. The impostor would
+        // take it for a mirror, so such materials are drawn through a matte copy.
+        static List<Material> ReplaceSimpleMaterials(List<Part> parts)
+        {
+            var copies = new Dictionary<Material, Material>();
+            for (int i = 0; i < parts.Count; i++)
+            {
+                Part part = parts[i];
+                Material material = part.material;
+                if (!material.shader.keywordSpace.FindKeyword("_SPECULAR_COLOR").isValid
+                    || material.IsKeywordEnabled("_SPECULAR_COLOR") || material.IsKeywordEnabled("_SPECGLOSSMAP"))
+                    continue;
+                if (!copies.TryGetValue(material, out Material copy))
+                {
+                    copy = new Material(material) { hideFlags = HideFlags.HideAndDontSave };
+                    copy.EnableKeyword("_SPECULAR_COLOR");
+                    copy.DisableKeyword("_GLOSSINESS_FROM_BASE_ALPHA");
+                    copy.SetColor("_SpecColor", Color.clear);
+                    copies.Add(material, copy);
+                }
+                part.material = copy;
+                parts[i] = part;
+            }
+            return new List<Material>(copies.Values);
         }
 
         static Mesh CopyFirstMeshLod(Mesh mesh)

@@ -107,7 +107,7 @@ namespace Farcard.Editor.Tests
             Mesh mesh = Object.Instantiate(filter.sharedMesh);
             filter.sharedMesh = mesh;
             mesh.triangles = open;
-            Color32[] expected = ReadAlbedo(ImpostorBaker.Bake(source, Settings, AssetPath));
+            Color32[] expected = ReadAtlas(ImpostorBaker.Bake(source, Settings, AssetPath).albedoAtlas);
 
             var both = new int[open.Length + cube.Length];
             open.CopyTo(both, 0);
@@ -119,16 +119,34 @@ namespace Farcard.Editor.Tests
                 new MeshLodRange { indexStart = 0, indexCount = (uint)open.Length },
                 new MeshLodRange { indexStart = (uint)open.Length, indexCount = (uint)cube.Length },
             }, 0);
-            Color32[] actual = ReadAlbedo(ImpostorBaker.Bake(source, Settings, AssetPath));
+            Color32[] actual = ReadAtlas(ImpostorBaker.Bake(source, Settings, AssetPath).albedoAtlas);
             Object.DestroyImmediate(mesh);
 
             Assert.That(actual, Is.EqualTo(expected));
         }
 
-        // The atlas is not readable, so it is copied through the GPU.
-        static Color32[] ReadAlbedo(ImpostorAsset asset)
+        [Test]
+        public void SimpleLitWithoutSpecularIsBakedMatte()
         {
-            Texture2D atlas = asset.albedoAtlas;
+            var material = new Material(Shader.Find("Universal Render Pipeline/Simple Lit"));
+            source.GetComponent<MeshRenderer>().sharedMaterial = material;
+            material.DisableKeyword("_SPECULAR_COLOR");
+            Color32[] matte = ReadAtlas(ImpostorBaker.Bake(source, Settings, AssetPath).surfaceAtlas);
+            bool untouched = !material.IsKeywordEnabled("_SPECULAR_COLOR");
+
+            material.EnableKeyword("_SPECULAR_COLOR");
+            material.SetColor("_SpecColor", new Color(1f, 1f, 1f, 0.5f));
+            Color32[] glossy = ReadAtlas(ImpostorBaker.Bake(source, Settings, AssetPath).surfaceAtlas);
+            Object.DestroyImmediate(material);
+
+            Assert.That(untouched, Is.True);
+            Assert.That(Array.ConvertAll(matte, c => (int)c.a), Is.All.LessThan(4));
+            Assert.That(Array.ConvertAll(glossy, c => (int)c.a), Has.Some.InRange(120, 136));
+        }
+
+        // The atlas is not readable, so it is copied through the GPU.
+        static Color32[] ReadAtlas(Texture2D atlas)
+        {
             RenderTexture previous = RenderTexture.active;
             RenderTexture target = RenderTexture.GetTemporary(atlas.width, atlas.height, 0, RenderTextureFormat.ARGB32);
             Graphics.Blit(atlas, target);
