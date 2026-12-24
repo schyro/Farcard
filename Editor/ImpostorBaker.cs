@@ -99,6 +99,7 @@ namespace Farcard.Editor
             AtlasMips.Level[] levels = AtlasMips.Build(albedo, surface, size, mipCount, Cutoff);
 
             var asset = ScriptableObject.CreateInstance<ImpostorAsset>();
+            asset.sourceId = SourceId(source);
             asset.grid = settings.grid;
             asset.tileSize = settings.tileSize;
             asset.fullSphere = settings.fullSphere;
@@ -122,6 +123,7 @@ namespace Farcard.Editor
                 existing = asset;
             }
 
+            existing.sourceId = asset.sourceId;
             existing.grid = asset.grid;
             existing.tileSize = asset.tileSize;
             existing.fullSphere = asset.fullSphere;
@@ -155,20 +157,46 @@ namespace Farcard.Editor
             return stored;
         }
 
+        /// <summary>Visible mesh renderers of the most detailed level, without impostors.</summary>
+        internal static List<Renderer> CollectRenderers(GameObject source)
+        {
+            var excluded = new HashSet<Renderer>();
+            foreach (LODGroup group in source.GetComponentsInChildren<LODGroup>())
+            {
+                LOD[] levels = group.GetLODs();
+                for (int i = 1; i < levels.Length; i++)
+                    excluded.UnionWith(levels[i].renderers);
+                if (levels.Length > 0)
+                    excluded.ExceptWith(levels[0].renderers);
+            }
+
+            var renderers = new List<Renderer>();
+            foreach (MeshRenderer renderer in source.GetComponentsInChildren<MeshRenderer>())
+            {
+                if (!renderer.enabled || excluded.Contains(renderer) || renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly
+                    || !renderer.TryGetComponent(out MeshFilter filter) || filter.sharedMesh == null
+                    || renderer.sharedMaterial != null && renderer.sharedMaterial.shader.name == ShaderName)
+                    continue;
+                renderers.Add(renderer);
+            }
+            return renderers;
+        }
+
+        /// <summary>Stable id of the object. Unmodified instances share the id of their prefab.</summary>
+        internal static string SourceId(GameObject source)
+        {
+            if (PrefabUtility.IsAnyPrefabInstanceRoot(source) && !PrefabUtility.HasPrefabInstanceAnyOverrides(source, false))
+                source = PrefabUtility.GetCorrespondingObjectFromSource(source);
+            return GlobalObjectId.GetGlobalObjectIdSlow(source).ToString();
+        }
+
         static List<Part> CollectParts(GameObject source)
         {
-            Renderer[] renderers = source.GetComponentsInChildren<Renderer>();
-            var group = source.GetComponentInChildren<LODGroup>();
-            if (group != null && group.lodCount > 0)
-                renderers = group.GetLODs()[0].renderers;
-
             var parts = new List<Part>();
             Matrix4x4 toRoot = source.transform.worldToLocalMatrix;
-            foreach (Renderer renderer in renderers)
+            foreach (Renderer renderer in CollectRenderers(source))
             {
-                if (renderer is not MeshRenderer || !renderer.TryGetComponent(out MeshFilter filter) || filter.sharedMesh == null)
-                    continue;
-
+                var filter = renderer.GetComponent<MeshFilter>();
                 Material[] materials = renderer.sharedMaterials;
                 if (materials.Length == 0)
                     continue;
@@ -470,7 +498,8 @@ namespace Farcard.Editor
             }
 
             var mesh = new Mesh { name = name, vertices = vertices, triangles = triangles };
-            mesh.bounds = new Bounds(shape.center, Vector3.one * (shape.radius * 2f));
+            mesh.bounds = new Bounds(shape.center,
+                new Vector3(shape.cylinderRadius, shape.cylinderHalfHeight, shape.cylinderRadius) * 2f);
             mesh.UploadMeshData(true);
             return mesh;
         }

@@ -18,6 +18,9 @@ namespace Farcard
         [Tooltip("Whether views from below the object were baked too.")]
         public bool fullSphere;
 
+        [HideInInspector, Tooltip("Editor id of the baked object, so that baking it again updates this file.")]
+        public string sourceId;
+
         public Texture2D albedoAtlas;
         public Texture2D surfaceAtlas;
 
