@@ -31,6 +31,7 @@ CBUFFER_END
 // another view finds something nearer. Chosen by comparing cards with their meshes.
 #define FARCARD_MISS_FALLOFF 0.5
 #define FARCARD_BEHIND_FALLOFF 0.2
+#define FARCARD_EMPTY_WEIGHT 0.5      // weight of a view that found nothing, compared to one that found the surface
 
 // The card lies in front of the object, so the real surface is never nearer than the card.
 // Telling the hardware so keeps the early depth test working.
@@ -321,12 +322,18 @@ ImpostorSurface TraceImpostor(Varyings input)
     float start = -dot(o, v) / dot(v, v);
 
     ViewSample a = SampleView(input.cells.xy, input.cardOS, ray, lod, start, 2);
-    ViewSample b = SampleView(input.cells.zw, input.cardOS, ray, lod, a.t, 1);
-    ViewSample c = SampleView(input.lastCell, input.cardOS, ray, lod, a.t, 1);
+    // Only a view that found the surface gives the next one a better start.
+    start = a.albedo.a >= _Cutoff ? a.t : start;
+    ViewSample b = SampleView(input.cells.zw, input.cardOS, ray, lod, start, 2);
+    start = a.albedo.a < _Cutoff && b.albedo.a >= _Cutoff ? b.t : start;
+    ViewSample c = SampleView(input.lastCell, input.cardOS, ray, lod, start, 2);
 
-    float3 w = input.weights.xyz * float3(a.confidence, b.confidence, c.confidence);
+    // A surface on the ray proves that something is there. An empty texel only says that the search ended
+    // in the wrong place or that this one point is empty, so it counts less.
+    float3 found = float3(a.albedo.a, b.albedo.a, c.albedo.a);
+    float3 w = input.weights.xyz * float3(a.confidence, b.confidence, c.confidence) * lerp(FARCARD_EMPTY_WEIGHT, 1.0, found);
     w /= w.x + w.y + w.z;
-    w *= float3(a.albedo.a, b.albedo.a, c.albedo.a);
+    w *= found;
     float coverage = w.x + w.y + w.z;
 
     #if !defined(_SHOW_STRIPS)
@@ -335,7 +342,7 @@ ImpostorSurface TraceImpostor(Varyings input)
 
     // Views can see past an edge that hides the background from here.
     float3 t = float3(a.t, b.t, c.t);
-    float3 covered = float3(a.albedo.a, b.albedo.a, c.albedo.a) > 0.3 ? t : 1e9;
+    float3 covered = found > 0.3 ? t : 1e9;
     float nearest = min(covered.x, min(covered.y, covered.z));
     w *= exp2(-max(t - nearest, 0.0) / TexelSize() * FARCARD_BEHIND_FALLOFF);
     w /= max(w.x + w.y + w.z, 1e-6);
