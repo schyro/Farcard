@@ -1,0 +1,6 @@
+{
+    "name": "Farcard.Runtime",
+    "rootNamespace": "Farcard",
+    "references": [],
+    "autoReferenced": true
+}

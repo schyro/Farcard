@@ -1,0 +1,7 @@
+{
+    "name": "Farcard.Editor",
+    "rootNamespace": "Farcard.Editor",
+    "references": ["Farcard.Runtime"],
+    "includePlatforms": ["Editor"],
+    "autoReferenced": true
+}

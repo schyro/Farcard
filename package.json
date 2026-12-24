@@ -1,0 +1,13 @@
+{
+  "name": "com.schyro.farcard",
+  "version": "0.1.0",
+  "displayName": "Farcard",
+  "description": "Octahedral impostors for URP: bake any prefab into a silhouette-fitted card that stands in for the mesh at a distance.",
+  "unity": "6000.3",
+  "license": "MIT",
+  "keywords": ["impostor", "octahedral", "billboard", "lod", "urp"],
+  "author": { "name": "Serkan Yalnız" },
+  "dependencies": {
+    "com.unity.render-pipelines.universal": "17.3.0"
+  }
+}
