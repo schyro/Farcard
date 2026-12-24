@@ -185,7 +185,7 @@ namespace Farcard.Editor
             {
                 if (!renderer.enabled || excluded.Contains(renderer) || renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly
                     || !renderer.TryGetComponent(out MeshFilter filter) || filter.sharedMesh == null
-                    || renderer.sharedMaterial != null && renderer.sharedMaterial.shader.name == ShaderName)
+                    || IsImpostor(renderer))
                     continue;
                 renderers.Add(renderer);
             }

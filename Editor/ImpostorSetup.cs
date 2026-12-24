@@ -4,6 +4,8 @@ using System.IO;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
+using Object = UnityEngine.Object;
 
 namespace Farcard.Editor
 {
@@ -55,13 +57,14 @@ namespace Farcard.Editor
 
         /// <summary>
         /// Adds the impostor behind the existing levels, or creates a LODGroup when there is none.
-        /// Returns false when the object already shows this impostor or cannot take it.
+        /// An impostor that is already there is replaced and keeps its level.
+        /// Returns false when nothing changed.
         /// </summary>
         public static bool AddLod(GameObject target, ImpostorAsset asset, float transition = DefaultTransition)
         {
-            foreach (MeshFilter filter in target.GetComponentsInChildren<MeshFilter>(true))
-                if (filter.sharedMesh == asset.stripMesh)
-                    return false;
+            MeshRenderer current = FindImpostor(target);
+            if (current != null)
+                return Replace(current, asset);
 
             var group = target.GetComponent<LODGroup>();
             if (group == null && target.GetComponentInChildren<LODGroup>(true) != null)
@@ -128,9 +131,46 @@ namespace Farcard.Editor
             serialized.ApplyModifiedProperties();
         }
 
-        /// <summary>Path of the impostor asset of an object. A second object of the same name gets its own file.</summary>
+        /// <summary>The impostor among the levels of the object's own LODGroup.</summary>
+        static MeshRenderer FindImpostor(GameObject target)
+        {
+            if (!target.TryGetComponent(out LODGroup group))
+                return null;
+            foreach (LOD level in group.GetLODs())
+                foreach (Renderer renderer in level.renderers)
+                    if (renderer is MeshRenderer mesh && ImpostorBaker.IsImpostor(mesh) && mesh.TryGetComponent(out MeshFilter _))
+                        return mesh;
+            return null;
+        }
+
+        static bool Replace(MeshRenderer renderer, ImpostorAsset asset)
+        {
+            var filter = renderer.GetComponent<MeshFilter>();
+            if (filter.sharedMesh == asset.mesh && renderer.sharedMaterial == asset.material)
+                return false;
+
+            Undo.RecordObjects(new Object[] { filter, renderer }, "Replace Farcard Impostor");
+            filter.sharedMesh = asset.mesh;
+            renderer.sharedMaterial = asset.material;
+            return true;
+        }
+
+        /// <summary>
+        /// Path of the impostor asset of an object. An object that already has an impostor keeps its file,
+        /// unless that file belongs to another object. A second object of the same name gets its own file.
+        /// </summary>
         public static string AssetPath(GameObject target)
         {
+            MeshRenderer current = FindImpostor(target);
+            if (current != null)
+            {
+                string currentPath = AssetDatabase.GetAssetPath(current.sharedMaterial);
+                var currentAsset = AssetDatabase.LoadAssetAtPath<ImpostorAsset>(currentPath);
+                if (currentAsset != null
+                    && (currentAsset.sourceId == ImpostorBaker.SourceId(target) || !SourceExists(currentAsset.sourceId)))
+                    return currentPath;
+            }
+
             string name = target.name;
             foreach (char c in Path.GetInvalidFileNameChars())
                 name = name.Replace(c, '_');
@@ -146,6 +186,17 @@ namespace Farcard.Editor
                 if (existing != null && existing.sourceId == sourceId)
                     return path;
             }
+        }
+
+        // Ids of objects in unsaved scenes change, so an impostor can outlive the id it was baked from.
+        static bool SourceExists(string sourceId)
+        {
+            if (!GlobalObjectId.TryParse(sourceId, out GlobalObjectId id))
+                return false;
+            if (GlobalObjectId.GlobalObjectIdentifierToObjectSlow(id) != null)
+                return true;
+            string path = AssetDatabase.GUIDToAssetPath(id.assetGUID);
+            return path.EndsWith(".unity") && !SceneManager.GetSceneByPath(path).isLoaded;
         }
 
         static Renderer CreateChild(GameObject target, ImpostorAsset asset, List<Renderer> sources)

@@ -49,7 +49,7 @@ namespace Farcard.Editor
             settings.fullSphere = EditorGUILayout.Toggle(
                 new GUIContent("Views From Below", "Bake a full sphere, for objects seen from underneath."), settings.fullSphere);
             transition = EditorGUILayout.Slider(
-                new GUIContent("Transition Height", "Screen height below which the impostor replaces the mesh."), transition, 0.02f, 0.5f);
+                new GUIContent("Transition Height", "Screen height below which the impostor replaces the mesh. Used when the impostor is added; later, edit the LODGroup."), transition, 0.02f, 0.5f);
 
             int size = settings.grid * settings.tileSize;
             float megabytes = 2f * size * size * 4f / 3f / (1024f * 1024f);

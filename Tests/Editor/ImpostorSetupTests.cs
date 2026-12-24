@@ -15,8 +15,8 @@ namespace Farcard.Editor.Tests
         {
             target = GameObject.CreatePrimitive(PrimitiveType.Cube);
             asset = ScriptableObject.CreateInstance<ImpostorAsset>();
-            asset.stripMesh = new Mesh();
-            asset.material = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+            asset.mesh = new Mesh();
+            asset.material = new Material(Shader.Find("Farcard/Impostor"));
         }
 
         [TearDown]
@@ -49,6 +49,26 @@ namespace Farcard.Editor.Tests
             for (int i = 1; i < levels.Length; i++)
                 Assert.That(levels[i].screenRelativeTransitionHeight,
                     Is.LessThan(levels[i - 1].screenRelativeTransitionHeight), $"level {i}");
+        }
+
+        [Test]
+        public void AddLodReplacesAnotherImpostor()
+        {
+            ImpostorSetup.AddLod(target, asset);
+            var other = ScriptableObject.CreateInstance<ImpostorAsset>();
+            other.mesh = new Mesh();
+            other.material = new Material(asset.material);
+
+            Assert.That(ImpostorSetup.AddLod(target, other), Is.True);
+
+            LOD[] levels = target.GetComponent<LODGroup>().GetLODs();
+            Assert.That(levels.Length, Is.EqualTo(2));
+            Assert.That(levels[1].renderers[0].GetComponent<MeshFilter>().sharedMesh, Is.SameAs(other.mesh));
+            Assert.That(levels[1].renderers[0].sharedMaterial, Is.SameAs(other.material));
+
+            Object.DestroyImmediate(other.mesh);
+            Object.DestroyImmediate(other.material);
+            Object.DestroyImmediate(other);
         }
 
         [Test]
