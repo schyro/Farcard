@@ -26,7 +26,6 @@ CBUFFER_END
 #define FARCARD_MIN_VIEWER_DISTANCE 5.0
 #define FARCARD_LOWEST_VIEWER -0.25
 
-#define FARCARD_DEPTH_STEPS 2
 
 // How fast a view loses weight, per texel, when its depth search misses the surface and when
 // another view finds something nearer. Chosen by comparing cards with their meshes.
@@ -133,6 +132,17 @@ float2 MergedStrip(uint2 a, uint2 b, uint2 c, uint strip)
     return float2(min(first.x, min(first.y, first.z)), max(last.x, max(last.y, last.z)) + 1.0) / 8.0 - 1.0;
 }
 
+// xy: grid cell, z: blend weight
+void SortViews(inout float3 a, inout float3 b)
+{
+    if (a.z < b.z)
+    {
+        float3 swap = a;
+        a = b;
+        b = swap;
+    }
+}
+
 // viewer: position relative to the object center (w = 1) or direction towards the viewer (w = 0), object space
 // pixelAngle: size of a pixel at distance 1, or its size when the viewer is a direction
 Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
@@ -157,9 +167,17 @@ Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
     float2 g = OctahedralEncode(d) * (_Grid.x - 1.0);
     float2 cell = min(floor(g), _Grid.x - 2.0);
     float2 f = g - cell;
-    o.cells = float4(cell, cell + (f.x > f.y ? float2(1, 0) : float2(0, 1)));
-    o.lastCell = cell + 1.0;
-    o.weights = float4(1.0 - max(f.x, f.y), abs(f.x - f.y), min(f.x, f.y), input.corner.z);
+    float3 a = float3(cell, 1.0 - max(f.x, f.y));
+    float3 b = float3(cell + (f.x > f.y ? float2(1, 0) : float2(0, 1)), abs(f.x - f.y));
+    float3 c = float3(cell + 1.0, min(f.x, f.y));
+
+    // The view closest to the viewer first: its depth is the most reliable.
+    SortViews(a, b);
+    SortViews(b, c);
+    SortViews(a, b);
+    o.cells = float4(a.xy, b.xy);
+    o.lastCell = c.xy;
+    o.weights = float4(a.z, b.z, c.z, input.corner.z);
 
     // Nothing in the bounding cylinder can appear outside this range.
     float2 halfSize = CardHalfSize(d);
@@ -246,7 +264,8 @@ float TexelSize()
     return 2.0 * _Extent.x / _Grid.y;
 }
 
-ViewSample SampleView(float2 cell, float3 origin, float3 ray, float lod)
+// start: guess for the distance to the surface along the ray
+ViewSample SampleView(float2 cell, float3 origin, float3 ray, float lod, float start, uniform int steps)
 {
     float3 d = OctahedralDecode(cell / (_Grid.x - 1.0));
     float3 right, up;
@@ -256,12 +275,12 @@ ViewSample SampleView(float2 cell, float3 origin, float3 ray, float lod)
     float3 r = float3(dot(ray, right), dot(ray, up), dot(ray, d)) / _Extent.xyz;
     r.z = min(r.z, -1e-3);
 
-    // Slide along the ray to the depth stored in this view, starting from the center plane.
+    // Slide along the ray to the depth stored in this view.
     float inset = 0.5 * exp2(lod) / _Grid.y;
-    float t = -q.z / r.z;
+    float t = start;
     float2 uv = 0;
     float4 surface = 0;
-    for (int i = 0; i < FARCARD_DEPTH_STEPS; i++)
+    [unroll] for (int i = 0; i < steps; i++)
     {
         uv = (clamp((q.xy + r.xy * t) * 0.5 + 0.5, inset, 1.0 - inset) + cell) / _Grid.x;
         surface = SAMPLE_TEXTURE2D_LOD(_SurfaceAtlas, sampler_SurfaceAtlas, uv, lod);
@@ -296,9 +315,14 @@ ImpostorSurface TraceImpostor(Varyings input)
     float2 dx = ddx(input.texel), dy = ddy(input.texel);
     float lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8)), 0.0, _Grid.z);
 
-    ViewSample a = SampleView(input.cells.xy, input.cardOS, ray, lod);
-    ViewSample b = SampleView(input.cells.zw, input.cardOS, ray, lod);
-    ViewSample c = SampleView(input.lastCell, input.cardOS, ray, lod);
+    // Start where the ray comes closest to the center, measured in proportions of the object: near the
+    // axis of a tall one and near the ground plane of a flat one.
+    float3 o = input.cardOS / _Cylinder.xyx, v = ray / _Cylinder.xyx;
+    float start = -dot(o, v) / dot(v, v);
+
+    ViewSample a = SampleView(input.cells.xy, input.cardOS, ray, lod, start, 2);
+    ViewSample b = SampleView(input.cells.zw, input.cardOS, ray, lod, a.t, 1);
+    ViewSample c = SampleView(input.lastCell, input.cardOS, ray, lod, a.t, 1);
 
     float3 w = input.weights.xyz * float3(a.confidence, b.confidence, c.confidence);
     w /= w.x + w.y + w.z;
