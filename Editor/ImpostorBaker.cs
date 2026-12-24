@@ -313,7 +313,7 @@ namespace Farcard.Editor
             }
 
             if (parts.Count == 0)
-                throw new InvalidOperationException($"'{source.name}' has no mesh renderers to bake.");
+                throw new InvalidOperationException($"'{source.name}' has no visible mesh renderer with a material to bake.");
             return parts;
         }
 
