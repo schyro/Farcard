@@ -82,7 +82,17 @@ namespace Farcard.Editor
 
             List<Part> parts = CollectParts(source);
             Shape shape = Measure(parts, settings);
-            RenderAtlases(parts, shape, settings, out Vector4[] albedo, out Vector4[] surface, out Vector2 average);
+            Vector4[] albedo, surface;
+            Vector2 average;
+            List<Mesh> copies = ReplaceMeshLods(parts);
+            try
+            {
+                RenderAtlases(parts, shape, settings, out albedo, out surface, out average);
+            }
+            finally
+            {
+                copies.ForEach(UnityEngine.Object.DestroyImmediate);
+            }
 
             int size = settings.grid * settings.tileSize;
             int mipCount = AtlasMips.MipCount(settings.tileSize, size);
@@ -184,6 +194,62 @@ namespace Farcard.Editor
 
         /// <summary>Stable id of the object. Unmodified instances share the id of their prefab.</summary>
         internal static string SourceId(GameObject source)
+        // CommandBuffer.DrawMesh draws all Mesh LODs of a submesh on top of each other, so meshes that have
+        // them are drawn through a copy of their most detailed level.
+        static List<Mesh> ReplaceMeshLods(List<Part> parts)
+        {
+            var copies = new Dictionary<Mesh, Mesh>();
+            for (int i = 0; i < parts.Count; i++)
+            {
+                Part part = parts[i];
+                if (part.mesh.lodCount < 2)
+                    continue;
+                if (!copies.TryGetValue(part.mesh, out Mesh copy))
+                    copies.Add(part.mesh, copy = CopyFirstMeshLod(part.mesh));
+                part.mesh = copy;
+                parts[i] = part;
+            }
+            return new List<Mesh>(copies.Values);
+        }
+
+        static Mesh CopyFirstMeshLod(Mesh mesh)
+        {
+            using Mesh.MeshDataArray sourceArray = MeshUtility.AcquireReadOnlyMeshData(mesh);
+            Mesh.MeshData source = sourceArray[0];
+            Mesh.MeshDataArray targetArray = Mesh.AllocateWritableMeshData(1);
+            Mesh.MeshData target = targetArray[0];
+
+            target.SetVertexBufferParams(source.vertexCount, mesh.GetVertexAttributes());
+            for (int stream = 0; stream < source.vertexBufferCount; stream++)
+                target.GetVertexData<byte>(stream).CopyFrom(source.GetVertexData<byte>(stream));
+
+            int indexCount = 0;
+            for (int i = 0; i < source.subMeshCount; i++)
+                indexCount += (int)mesh.GetLod(i, 0).indexCount;
+            target.SetIndexBufferParams(indexCount, IndexFormat.UInt32);
+            NativeArray<int> indices = target.GetIndexData<int>();
+            target.subMeshCount = source.subMeshCount;
+            int start = 0;
+            for (int i = 0; i < source.subMeshCount; i++)
+            {
+                int count = (int)mesh.GetLod(i, 0).indexCount;
+                source.GetIndices(indices.GetSubArray(start, count), i, 0);
+                target.SetSubMesh(i, new SubMeshDescriptor(start, count, source.GetSubMesh(i).topology),
+                    MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontValidateIndices);
+                start += count;
+            }
+
+            var copy = new Mesh { name = mesh.name, hideFlags = HideFlags.HideAndDontSave };
+            Mesh.ApplyAndDisposeWritableMeshData(targetArray, copy);
+            copy.bounds = mesh.bounds;
+            return copy;
+        }
+
+        internal static bool IsImpostor(Renderer renderer)
+        {
+            return renderer.sharedMaterial != null && renderer.sharedMaterial.shader.name == ShaderName;
+        }
+
         {
             if (PrefabUtility.IsAnyPrefabInstanceRoot(source) && !PrefabUtility.HasPrefabInstanceAnyOverrides(source, false))
                 source = PrefabUtility.GetCorrespondingObjectFromSource(source);

@@ -87,6 +87,61 @@ namespace Farcard.Editor.Tests
             Assert.Throws<InvalidOperationException>(() => ImpostorBaker.Bake(source, Settings, AssetPath));
         }
 
+        [Test]
+        public void CardHasStripsAndTheWholeCardAsMeshLods()
+        {
+            Mesh mesh = ImpostorBaker.Bake(source, Settings, AssetPath).mesh;
+
+            Assert.That(mesh.lodCount, Is.EqualTo(2));
+            Assert.That(mesh.GetLod(0, 0).indexCount, Is.EqualTo(StripBuilder.StripCount * 6));
+            Assert.That(mesh.GetLod(0, 1).indexCount, Is.EqualTo(6));
+        }
+
+        // The first level lacks a side that the second one has, so drawing both would close the hole.
+        [Test]
+        public void OnlyTheFirstMeshLodIsBaked()
+        {
+            var filter = source.GetComponent<MeshFilter>();
+            int[] cube = filter.sharedMesh.triangles;
+            int[] open = cube[6..];
+            Mesh mesh = Object.Instantiate(filter.sharedMesh);
+            filter.sharedMesh = mesh;
+            mesh.triangles = open;
+            Color32[] expected = ReadAlbedo(ImpostorBaker.Bake(source, Settings, AssetPath));
+
+            var both = new int[open.Length + cube.Length];
+            open.CopyTo(both, 0);
+            cube.CopyTo(both, open.Length);
+            mesh.triangles = both;
+            mesh.lodCount = 2;
+            mesh.SetLods(new[]
+            {
+                new MeshLodRange { indexStart = 0, indexCount = (uint)open.Length },
+                new MeshLodRange { indexStart = (uint)open.Length, indexCount = (uint)cube.Length },
+            }, 0);
+            Color32[] actual = ReadAlbedo(ImpostorBaker.Bake(source, Settings, AssetPath));
+            Object.DestroyImmediate(mesh);
+
+            Assert.That(actual, Is.EqualTo(expected));
+        }
+
+        // The atlas is not readable, so it is copied through the GPU.
+        static Color32[] ReadAlbedo(ImpostorAsset asset)
+        {
+            Texture2D atlas = asset.albedoAtlas;
+            RenderTexture previous = RenderTexture.active;
+            RenderTexture target = RenderTexture.GetTemporary(atlas.width, atlas.height, 0, RenderTextureFormat.ARGB32);
+            Graphics.Blit(atlas, target);
+            RenderTexture.active = target;
+            var copy = new Texture2D(atlas.width, atlas.height, TextureFormat.RGBA32, false);
+            copy.ReadPixels(new Rect(0, 0, atlas.width, atlas.height), 0, 0);
+            RenderTexture.active = previous;
+            RenderTexture.ReleaseTemporary(target);
+            Color32[] pixels = copy.GetPixels32();
+            Object.DestroyImmediate(copy);
+            return pixels;
+        }
+
         static Material CreateMaterialAsset(string path)
         {
             var material = new Material(Shader.Find("Universal Render Pipeline/Lit"));
