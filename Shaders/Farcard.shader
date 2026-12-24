@@ -7,6 +7,8 @@ Shader "Farcard/Impostor"
         [NoScaleOffset] _StripTexture ("Strips", 2D) = "black" {}
         _Cutoff ("Coverage Cutoff", Range(0.05, 0.95)) = 0.5
         _Metallic ("Metallic", Range(0, 1)) = 0
+        _CardShadowBias ("Shadow Bias (texels)", Range(0, 16)) = 6
+        [Toggle(_SHOW_STRIPS)] _ShowStrips ("Show Strips", Float) = 0
         [HideInInspector] _Center ("Center", Vector) = (0, 0, 0, 0)
         [HideInInspector] _Extent ("Extent", Vector) = (1, 1, 1, 0)
         [HideInInspector] _Cylinder ("Cylinder", Vector) = (1, 1, 0, 0)
@@ -45,6 +47,7 @@ Shader "Farcard/Impostor"
             #pragma multi_compile_fragment _ _REFLECTION_PROBE_ATLAS
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
             #pragma multi_compile_fragment _ _SCREEN_SPACE_OCCLUSION
+            #pragma shader_feature_local_fragment _SHOW_STRIPS
             #pragma multi_compile_fragment _ _LIGHT_COOKIES
             #pragma multi_compile _ _LIGHT_LAYERS
             #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
@@ -89,6 +92,7 @@ Shader "Farcard/Impostor"
             #pragma multi_compile_fragment _ _REFLECTION_PROBE_BOX_PROJECTION
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
             #pragma multi_compile_fragment _ _RENDER_PASS_ENABLED
+            #pragma shader_feature_local_fragment _SHOW_STRIPS
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
             #pragma multi_compile _ _CLUSTER_LIGHT_LOOP
             #pragma multi_compile _ LOD_FADE_CROSSFADE
@@ -165,6 +169,7 @@ Shader "Farcard/Impostor"
                 float3 toLight = TransformObjectToWorldDir(input.viewerOS.w > 0.5
                     ? input.viewerOS.xyz - input.cardOS : input.viewerOS.xyz);
                 float3 positionWS = ApplyShadowBias(s.positionWS, toLight, toLight);
+                positionWS -= TransformObjectToWorldDir(TransformWorldToObjectDir(toLight) * (_CardShadowBias * TexelSize()), false);
                 depth = ConservativeDepth(TransformWorldToHClip(positionWS), input.positionCS.z);
                 return 0;
             }

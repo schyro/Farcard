@@ -13,7 +13,7 @@ namespace Farcard.Editor
         {
             public int size;
             public Vector4[] albedo;    // rgb, coverage
-            public Vector4[] surface;   // normal xy, depth, smoothness
+            public Vector4[] surface;   // octahedral normal, depth, smoothness
         }
 
         /// <summary>Levels that keep tiles whole and the atlas divisible into 4x4 compression blocks.</summary>
@@ -55,6 +55,7 @@ namespace Farcard.Editor
                 for (int x = 0; x < size; x++)
                 {
                     Vector4 albedo = Vector4.zero, surface = Vector4.zero;
+                    Vector3 normal = Vector3.zero;
                     float coverage = 0f;
                     for (int k = 0; k < 4; k++)
                     {
@@ -62,13 +63,22 @@ namespace Farcard.Editor
                         float w = source.albedo[index].w;
                         albedo += source.albedo[index] * w;
                         surface += source.surface[index] * w;
+                        normal += DecodeNormal(source.surface[index]) * w;
                         coverage += w;
                     }
 
                     if (coverage > 0f)
                     {
-                        albedo /= coverage;
+                        // Same rule as in FarcardBake.compute: rough detail reflects less.
+                        float length = Mathf.Clamp01(normal.magnitude / coverage);
+                        albedo *= length / coverage;
                         surface /= coverage;
+                        if (length > 1e-3f)
+                        {
+                            Vector2 encoded = EncodeNormal(normal);
+                            surface.x = encoded.x;
+                            surface.y = encoded.y;
+                        }
                     }
                     albedo.w = coverage * 0.25f;
                     result.albedo[y * size + x] = albedo;
@@ -76,6 +86,26 @@ namespace Farcard.Editor
                 }
             });
             return result;
+        }
+
+        public static Vector2 EncodeNormal(Vector3 n)
+        {
+            Vector2 p = new Vector2(n.x, n.y) / (Mathf.Abs(n.x) + Mathf.Abs(n.y) + Mathf.Abs(n.z));
+            return n.z >= 0f ? p : Fold(p);
+        }
+
+        public static Vector3 DecodeNormal(Vector2 e)
+        {
+            float z = 1f - Mathf.Abs(e.x) - Mathf.Abs(e.y);
+            Vector2 p = z >= 0f ? e : Fold(e);
+            return new Vector3(p.x, p.y, z).normalized;
+        }
+
+        static Vector2 Fold(Vector2 p)
+        {
+            return new Vector2(
+                (1f - Mathf.Abs(p.y)) * (p.x >= 0f ? 1f : -1f),
+                (1f - Mathf.Abs(p.x)) * (p.y >= 0f ? 1f : -1f));
         }
 
         static void FillFromCoarser(Level fine, Level coarse)

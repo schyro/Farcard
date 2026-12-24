@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using Unity.Collections;
 using UnityEditor;
 using UnityEngine;
@@ -36,6 +37,9 @@ namespace Farcard.Editor
         const string ComputePath = "Packages/com.schyro.farcard/Shaders/FarcardBake.compute";
         const string ShaderName = "Farcard/Impostor";
         const float Cutoff = 0.5f;
+        const float MaxShadowBias = 6f;
+        const float FoliageNormalLength = 0.82f;
+        const float SolidNormalLength = 0.95f;
 
         // URP leaves these on after rendering a camera; they change what the G-buffer pass writes.
         static readonly string[] DisabledKeywords =
@@ -78,7 +82,7 @@ namespace Farcard.Editor
 
             List<Part> parts = CollectParts(source);
             Shape shape = Measure(parts, settings);
-            RenderAtlases(parts, shape, settings, out Vector4[] albedo, out Vector4[] surface, out float metallic);
+            RenderAtlases(parts, shape, settings, out Vector4[] albedo, out Vector4[] surface, out Vector2 average);
 
             int size = settings.grid * settings.tileSize;
             int mipCount = AtlasMips.MipCount(settings.tileSize, size);
@@ -103,7 +107,7 @@ namespace Farcard.Editor
             asset.stripTexture = CreateStripTexture(strips, settings.grid);
             asset.stripMesh = CreateCard("Strips", shape, StripBuilder.StripCount);
             asset.quadMesh = CreateCard("Quad", shape, 0);
-            asset.material = CreateMaterial(asset, shape, metallic, mipCount);
+            asset.material = CreateMaterial(asset, shape, average, mipCount);
 
             return Save(asset, existing, assetPath);
         }
@@ -201,15 +205,16 @@ namespace Farcard.Editor
 
         static Shape Measure(List<Part> parts, BakeSettings settings)
         {
-            var points = new List<Vector3>();
+            var collected = new List<Vector3>();
             foreach (Part part in parts)
             {
                 using Mesh.MeshDataArray data = MeshUtility.AcquireReadOnlyMeshData(part.mesh);
                 using var vertices = new NativeArray<Vector3>(data[0].vertexCount, Allocator.Temp);
                 data[0].GetVertices(vertices);
                 foreach (Vector3 vertex in vertices)
-                    points.Add(part.matrix.MultiplyPoint3x4(vertex));
+                    collected.Add(part.matrix.MultiplyPoint3x4(vertex));
             }
+            Vector3[] points = collected.ToArray();
 
             var bounds = new Bounds(points[0], Vector3.zero);
             foreach (Vector3 point in points)
@@ -225,26 +230,30 @@ namespace Farcard.Editor
 
             // The small margin keeps the outermost geometry off the tile border and the far plane.
             shape.radius = Mathf.Max(shape.radius * 1.01f, 1e-4f);
-            for (int y = 0; y < settings.grid; y++)
+            var halfTiles = new Vector2[settings.grid * settings.grid];
+            Vector3 center = shape.center;
+            Parallel.For(0, halfTiles.Length, view =>
             {
-                for (int x = 0; x < settings.grid; x++)
+                Vector3 direction = OctahedralMapping.ViewDirection(
+                    view % settings.grid, view / settings.grid, settings.grid, settings.fullSphere);
+                OctahedralMapping.ViewBasis(direction, out Vector3 right, out Vector3 up);
+                float width = 0f, height = 0f;
+                foreach (Vector3 point in points)
                 {
-                    Vector3 direction = OctahedralMapping.ViewDirection(x, y, settings.grid, settings.fullSphere);
-                    OctahedralMapping.ViewBasis(direction, out Vector3 right, out Vector3 up);
-                    foreach (Vector3 point in points)
-                    {
-                        Vector3 p = point - shape.center;
-                        shape.halfTile.x = Mathf.Max(shape.halfTile.x, Mathf.Abs(Vector3.Dot(p, right)));
-                        shape.halfTile.y = Mathf.Max(shape.halfTile.y, Mathf.Abs(Vector3.Dot(p, up)));
-                    }
+                    float x = point.x - center.x, y = point.y - center.y, z = point.z - center.z;
+                    width = Math.Max(width, Math.Abs(x * right.x + y * right.y + z * right.z));
+                    height = Math.Max(height, Math.Abs(x * up.x + y * up.y + z * up.z));
                 }
-            }
+                halfTiles[view] = new Vector2(width, height);
+            });
+            foreach (Vector2 half in halfTiles)
+                shape.halfTile = Vector2.Max(shape.halfTile, half);
             shape.halfTile = Vector2.Max(shape.halfTile * (1f + 4f / settings.tileSize), Vector2.one * 1e-4f);
             return shape;
         }
 
         static void RenderAtlases(List<Part> parts, Shape shape, BakeSettings settings,
-            out Vector4[] albedo, out Vector4[] surface, out float metallic)
+            out Vector4[] albedo, out Vector4[] surface, out Vector2 average)
         {
             var compute = AssetDatabase.LoadAssetAtPath<ComputeShader>(ComputePath);
             int size = settings.grid * settings.tileSize;
@@ -257,7 +266,7 @@ namespace Farcard.Editor
             depth.Create();
             RenderTexture albedoTarget = CreateTarget(size, GraphicsFormat.R32G32B32A32_SFloat, true);
             RenderTexture surfaceTarget = CreateTarget(size, GraphicsFormat.R32G32B32A32_SFloat, true);
-            RenderTexture metallicTarget = CreateTarget(size, GraphicsFormat.R32_SFloat, true);
+            RenderTexture extraTarget = CreateTarget(size, GraphicsFormat.R32G32_SFloat, true);
 
             var enabledKeywords = new List<string>();
             foreach (string keyword in DisabledKeywords)
@@ -299,7 +308,7 @@ namespace Farcard.Editor
                         cmd.SetComputeTextureParam(compute, 0, "_ViewDepth", depth, 0, RenderTextureSubElement.Depth);
                         cmd.SetComputeTextureParam(compute, 0, "_Albedo", albedoTarget);
                         cmd.SetComputeTextureParam(compute, 0, "_Surface", surfaceTarget);
-                        cmd.SetComputeTextureParam(compute, 0, "_Metallic", metallicTarget);
+                        cmd.SetComputeTextureParam(compute, 0, "_Extra", extraTarget);
                         cmd.SetComputeIntParams(compute, "_TileOffset", x * settings.tileSize, y * settings.tileSize);
                         cmd.SetComputeIntParam(compute, "_TileSize", settings.tileSize);
                         cmd.SetComputeIntParam(compute, "_SuperSample", settings.superSample);
@@ -320,7 +329,7 @@ namespace Farcard.Editor
 
                 albedo = ReadBack<Vector4>(albedoTarget);
                 surface = ReadBack<Vector4>(surfaceTarget);
-                metallic = WeightedAverage(ReadBack<float>(metallicTarget), albedo);
+                average = WeightedAverage(ReadBack<Vector2>(extraTarget), albedo);
             }
             finally
             {
@@ -331,7 +340,7 @@ namespace Farcard.Editor
                 Release(depth);
                 Release(albedoTarget);
                 Release(surfaceTarget);
-                Release(metallicTarget);
+                Release(extraTarget);
             }
         }
 
@@ -366,17 +375,18 @@ namespace Farcard.Editor
             return request.GetData<T>().ToArray();
         }
 
-        static float WeightedAverage(float[] values, Vector4[] coverage)
+        static Vector2 WeightedAverage(Vector2[] values, Vector4[] coverage)
         {
-            double sum = 0, weight = 0;
+            double x = 0, y = 0, weight = 0;
             for (int i = 0; i < values.Length; i++)
             {
-                sum += values[i] * coverage[i].w;
+                x += values[i].x * coverage[i].w;
+                y += values[i].y * coverage[i].w;
                 weight += coverage[i].w;
             }
             if (weight <= 0)
                 throw new InvalidOperationException("Every baked view is empty.");
-            return (float)(sum / weight);
+            return new Vector2((float)(x / weight), (float)(y / weight));
         }
 
         static Texture2D CreateAtlas(string name, AtlasMips.Level[] levels, bool isAlbedo)
@@ -465,7 +475,7 @@ namespace Farcard.Editor
             return mesh;
         }
 
-        static Material CreateMaterial(ImpostorAsset asset, Shape shape, float metallic, int mipCount)
+        static Material CreateMaterial(ImpostorAsset asset, Shape shape, Vector2 average, int mipCount)
         {
             var material = new Material(Shader.Find(ShaderName)) { name = "Impostor", enableInstancing = true };
             material.SetTexture("_AlbedoAtlas", asset.albedoAtlas);
@@ -475,7 +485,12 @@ namespace Farcard.Editor
             material.SetVector("_Extent", new Vector4(shape.halfTile.x, shape.halfTile.y, shape.radius, 0f));
             material.SetVector("_Cylinder", new Vector4(shape.cylinderRadius, shape.cylinderHalfHeight, 0f, 0f));
             material.SetVector("_Grid", new Vector4(asset.grid, asset.tileSize, mipCount - 1, asset.fullSphere ? 1f : 0f));
-            material.SetFloat("_Metallic", metallic);
+            material.SetFloat("_Metallic", average.x);
+
+            // Smooth surfaces need the bias against shadow acne. Foliage, whose normals vary inside a
+            // texel, needs the shadows its leaves cast on each other.
+            float solidity = Mathf.InverseLerp(FoliageNormalLength, SolidNormalLength, average.y);
+            material.SetFloat("_CardShadowBias", MaxShadowBias * solidity);
             material.SetFloat("_Cutoff", Cutoff);
             return material;
         }

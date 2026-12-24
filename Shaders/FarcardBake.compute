@@ -1,7 +1,7 @@
 #pragma kernel Resolve
 
 // Averages one supersampled G-buffer view into its tile of the atlases.
-// Normals are stored in the image plane of the view; the third axis is rebuilt at runtime.
+// Normals are octahedral, relative to the image plane of the view.
 
 Texture2D<float4> _GBuffer0;    // albedo, material flags
 Texture2D<float4> _GBuffer1;    // reflectivity or specular, occlusion
@@ -10,7 +10,7 @@ Texture2D<float> _ViewDepth;
 
 RWTexture2D<float4> _Albedo;    // linear albedo, coverage
 RWTexture2D<float4> _Surface;   // normal xy, depth, smoothness
-RWTexture2D<float> _Metallic;
+RWTexture2D<float2> _Extra;     // metallic, length of the averaged normal
 
 int2 _TileOffset;
 int _TileSize;
@@ -19,6 +19,12 @@ int _ReversedZ;
 float3 _ViewRight, _ViewUp, _ViewDirection;
 
 #define FLAG_SPECULAR_SETUP 8
+
+float2 EncodeNormal(float3 n)
+{
+    float2 p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    return n.z >= 0.0 ? p : (1.0 - abs(p.yx)) * (p >= 0.0 ? 1.0 : -1.0);
+}
 
 [numthreads(8, 8, 1)]
 void Resolve(uint3 id : SV_DispatchThreadID)
@@ -58,13 +64,16 @@ void Resolve(uint3 id : SV_DispatchThreadID)
     {
         _Albedo[target] = 0;
         _Surface[target] = 0;
-        _Metallic[target] = 0;
+        _Extra[target] = 0;
         return;
     }
 
-    float3 n = float3(dot(normal, _ViewRight), dot(normal, _ViewUp), max(dot(normal, _ViewDirection), 0.0));
-    n /= max(length(n), 1e-5);
-    _Albedo[target] = float4(albedo / count, count / (_SuperSample * _SuperSample));
-    _Surface[target] = float4(n.xy, depth / count, smoothness / count);
-    _Metallic[target] = metallic / count;
+    // Averaging normals that point in different directions gives a shorter vector. A surface like that
+    // reflects less than a flat one, and darkening the albedo by the length keeps the brightness.
+    normal /= count;
+    float3 n = float3(dot(normal, _ViewRight), dot(normal, _ViewUp), dot(normal, _ViewDirection));
+    n.z += dot(n, n) < 1e-6 ? 1e-3 : 0.0;
+    _Albedo[target] = float4(albedo / count * saturate(length(n)), count / (_SuperSample * _SuperSample));
+    _Surface[target] = float4(EncodeNormal(n), depth / count, smoothness / count);
+    _Extra[target] = float2(metallic / count, saturate(length(n)));
 }

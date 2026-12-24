@@ -18,7 +18,20 @@ CBUFFER_START(UnityPerMaterial)
     float4 _Grid;       // views per side, tile size, last mip, 1 for a full sphere
     float _Metallic;
     float _Cutoff;
+    float _CardShadowBias;  // in texels of a baked view
 CBUFFER_END
+
+// Strips are made for viewers at least this many bounding radii away and, on a half sphere, not
+// lower than this. Other viewers get the whole card. Must match StripBuilder.cs.
+#define FARCARD_MIN_VIEWER_DISTANCE 5.0
+#define FARCARD_LOWEST_VIEWER -0.25
+
+#define FARCARD_DEPTH_STEPS 2
+
+// How fast a view loses weight, per texel, when its depth search misses the surface and when
+// another view finds something nearer. Chosen by comparing cards with their meshes.
+#define FARCARD_MISS_FALLOFF 0.5
+#define FARCARD_BEHIND_FALLOFF 0.2
 
 // The card lies in front of the object, so the real surface is never nearer than the card.
 // Telling the hardware so keeps the early depth test working.
@@ -120,46 +133,6 @@ float2 MergedStrip(uint2 a, uint2 b, uint2 c, uint strip)
     return float2(min(first.x, min(first.y, first.z)), max(last.x, max(last.y, last.z)) + 1.0) / 8.0 - 1.0;
 }
 
-// Corner of the card in units of its half size.
-//   shrink: smallest scale perspective gives to a point behind the card
-//   sag:    how far points move vertically because the viewer is below the lowest baked view, in half heights
-//   pixel:  one screen pixel in half sizes
-float2 CardCorner(float3 corner, uint2 a, uint2 b, uint2 c, float shrink, float sag, float2 pixel)
-{
-    if (corner.z < 0.0)
-        return corner.xy * 2.0 - 1.0;
-
-    float bottom = corner.z / 4.0 - 1.0;
-    float top = bottom + 0.25;
-
-    // Rows of the silhouette that perspective or the lower viewer can bring into this strip.
-    float from = min(bottom, bottom / shrink) - sag - pixel.y;
-    float to = max(top, top / shrink) + sag + pixel.y;
-
-    float2 range = float2(1.0, -1.0);
-    [loop]
-    for (uint i = 0; i < 8; i++)
-    {
-        float rowBottom = i / 4.0 - 1.0;
-        if (rowBottom < to && rowBottom + 0.25 > from)
-        {
-            float2 strip = MergedStrip(a, b, c, i);
-            if (strip.x < strip.y)
-                range = float2(min(range.x, strip.x), max(range.y, strip.y));
-        }
-    }
-    if (range.x > range.y)
-        return 0.0;
-
-    // Perspective pulls edges towards the center: only an edge on the far side has to follow.
-    range.x = min(range.x, range.x * shrink) - pixel.x;
-    range.y = max(range.y, range.y * shrink) + pixel.x;
-
-    // Neighbouring strips overlap by a fraction of a pixel so that rounding cannot open a gap.
-    float2 rows = float2(bottom, top) + float2(-0.05, 0.05) * pixel.y;
-    return clamp(float2(corner.x < 0.5 ? range.x : range.y, corner.y < 0.5 ? rows.x : rows.y), -1.0, 1.0);
-}
-
 // viewer: position relative to the object center (w = 1) or direction towards the viewer (w = 0), object space
 // pixelAngle: size of a pixel at distance 1, or its size when the viewer is a direction
 Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
@@ -167,17 +140,18 @@ Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
     Varyings o = (Varyings)0;
     UNITY_TRANSFER_INSTANCE_ID(input, o);
 
+    // The card stands in front of the object. Its corners are laid out on the plane through the
+    // center and pulled towards the viewer from there.
     float viewerDistance = length(viewer.xyz);
     float3 d = viewer.xyz / viewerDistance;
-    float reach = min(_Cylinder.x * length(d.xz) + _Cylinder.y * abs(d.y), _Extent.z);
-    float front = reach;
-    float shrink = 1.0;
+    float front = min(_Cylinder.x * length(d.xz) + _Cylinder.y * abs(d.y), _Extent.z);
+    float pull = 1.0;
     float pixel = pixelAngle;
     if (viewer.w > 0.5)
     {
         front = min(front, viewerDistance * 0.95);
-        shrink = (viewerDistance - front) / (viewerDistance + reach);
-        pixel *= viewerDistance - front;
+        pull = 1.0 - front / viewerDistance;
+        pixel *= viewerDistance;
     }
 
     float2 g = OctahedralEncode(d) * (_Grid.x - 1.0);
@@ -187,16 +161,35 @@ Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
     o.lastCell = cell + 1.0;
     o.weights = float4(1.0 - max(f.x, f.y), abs(f.x - f.y), min(f.x, f.y), input.corner.z);
 
-    // A half sphere has no views from below. The side views are used there, and tilting them
-    // moves points up or down by their depth.
+    // Nothing in the bounding cylinder can appear outside this range.
     float2 halfSize = CardHalfSize(d);
-    float sag = _Grid.w < 0.5 && d.y < 0.0 ? (_Cylinder.x * -d.y + _Cylinder.y * (1.0 - length(d.xz))) / halfSize.y : 0.0;
+    float limit = 1.0 / pull;
+    float2 columns = float2(-limit, limit);
+    float2 rows = float2(-limit, limit);
+    if (input.corner.z >= 0.0)
+    {
+        bool cut = (viewer.w < 0.5 || viewerDistance >= FARCARD_MIN_VIEWER_DISTANCE * _Extent.z)
+            && (_Grid.w > 0.5 || d.y >= FARCARD_LOWEST_VIEWER);
+        if (cut)
+        {
+            float2 strip = MergedStrip(LoadStrips(o.cells.xy), LoadStrips(o.cells.zw), LoadStrips(o.lastCell), input.corner.z);
+            float margin = pixel / halfSize.x;
+            columns.x = strip.x <= -1.0 ? -limit : max(strip.x - margin, -limit);
+            columns.y = strip.y >= 1.0 ? limit : min(strip.y + margin, limit);
+            if (strip.x >= strip.y)
+                columns = 0.0;
+        }
 
-    float2 card = CardCorner(input.corner,
-        LoadStrips(o.cells.xy), LoadStrips(o.cells.zw), LoadStrips(o.lastCell),
-        shrink, sag, pixel / halfSize) * halfSize;
+        // Neighbouring strips overlap by a fraction of a pixel so that rounding cannot open a gap.
+        float bottom = input.corner.z / 4.0 - 1.0;
+        float overlap = 0.05 * pixel / halfSize.y;
+        rows.x = input.corner.z < 0.5 ? -limit : bottom - overlap;
+        rows.y = input.corner.z > 6.5 ? limit : bottom + 0.25 + overlap;
+    }
 
-    // Perspective only shrinks the silhouette on the card, because everything lies behind it.
+    float2 card = float2(input.corner.x < 0.5 ? columns.x : columns.y, input.corner.y < 0.5 ? rows.x : rows.y);
+    card *= halfSize * pull;
+
     float3 right, up;
     ViewBasis(d, right, up);
     o.cardOS = d * front + right * card.x + up * card.y;
@@ -244,7 +237,14 @@ struct ViewSample
     float4 albedo;      // a: coverage
     float3 normalOS;
     float smoothness;
+    float confidence;   // 1 when the depth search ended on the surface
 };
+
+// Width of a texel of a baked view in object units.
+float TexelSize()
+{
+    return 2.0 * _Extent.x / _Grid.y;
+}
 
 ViewSample SampleView(float2 cell, float3 origin, float3 ray, float lod)
 {
@@ -261,7 +261,7 @@ ViewSample SampleView(float2 cell, float3 origin, float3 ray, float lod)
     float t = -q.z / r.z;
     float2 uv = 0;
     float4 surface = 0;
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < FARCARD_DEPTH_STEPS; i++)
     {
         uv = (clamp((q.xy + r.xy * t) * 0.5 + 0.5, inset, 1.0 - inset) + cell) / _Grid.x;
         surface = SAMPLE_TEXTURE2D_LOD(_SurfaceAtlas, sampler_SurfaceAtlas, uv, lod);
@@ -274,10 +274,14 @@ ViewSample SampleView(float2 cell, float3 origin, float3 ray, float lod)
 
     ViewSample s;
     s.t = t;
+    float miss = abs(surface.z * 2.0 - 1.0 - q.z - r.z * t) * _Extent.z / TexelSize();
+    s.confidence = exp2(-miss * FARCARD_MISS_FALLOFF) + 1e-4;
     s.albedo = SAMPLE_TEXTURE2D_LOD(_AlbedoAtlas, sampler_AlbedoAtlas, uv, lod);
     s.albedo.a *= all(abs(position) <= 1.0) ? 1.0 : 0.0;
     float2 n = surface.xy * 2.0 - 1.0;
-    s.normalOS = right * n.x + up * n.y + d * sqrt(saturate(1.0 - dot(n, n)));
+    float nz = 1.0 - abs(n.x) - abs(n.y);
+    n = nz >= 0.0 ? n : OctahedralFold(n);
+    s.normalOS = normalize(right * n.x + up * n.y + d * nz);
     s.smoothness = surface.w;
     return s;
 }
@@ -296,16 +300,37 @@ ImpostorSurface TraceImpostor(Varyings input)
     ViewSample b = SampleView(input.cells.zw, input.cardOS, ray, lod);
     ViewSample c = SampleView(input.lastCell, input.cardOS, ray, lod);
 
-    float3 w = input.weights.xyz * float3(a.albedo.a, b.albedo.a, c.albedo.a);
+    float3 w = input.weights.xyz * float3(a.confidence, b.confidence, c.confidence);
+    w /= w.x + w.y + w.z;
+    w *= float3(a.albedo.a, b.albedo.a, c.albedo.a);
     float coverage = w.x + w.y + w.z;
-    clip(coverage - _Cutoff);
-    w /= coverage;
+
+    #if !defined(_SHOW_STRIPS)
+        clip(coverage - _Cutoff);
+    #endif
+
+    // Views can see past an edge that hides the background from here.
+    float3 t = float3(a.t, b.t, c.t);
+    float3 covered = float3(a.albedo.a, b.albedo.a, c.albedo.a) > 0.3 ? t : 1e9;
+    float nearest = min(covered.x, min(covered.y, covered.z));
+    w *= exp2(-max(t - nearest, 0.0) / TexelSize() * FARCARD_BEHIND_FALLOFF);
+    w /= max(w.x + w.y + w.z, 1e-6);
 
     ImpostorSurface s;
     s.albedo = a.albedo.rgb * w.x + b.albedo.rgb * w.y + c.albedo.rgb * w.z;
     s.normalWS = TransformObjectToWorldNormal(a.normalOS * w.x + b.normalOS * w.y + c.normalOS * w.z);
     s.smoothness = a.smoothness * w.x + b.smoothness * w.y + c.smoothness * w.z;
-    s.positionWS = CardToWorld(input.cardOS + ray * dot(w, float3(a.t, b.t, c.t)));
+    s.positionWS = CardToWorld(input.cardOS + ray * dot(w, t));
+    #if defined(_SHOW_STRIPS)
+        // Strips are tinted, and pixels that would be discarded are red.
+        s.albedo = lerp(s.albedo, HsvToRgb(float3((input.weights.w + 1.0) / 9.0, 0.7, 0.9)), 0.5);
+        if (coverage < _Cutoff)
+        {
+            s.albedo = float3(1, 0, 0);
+            s.positionWS = CardToWorld(input.cardOS);
+            s.normalWS = GetWorldSpaceNormalizeViewDir(s.positionWS);
+        }
+    #endif
     return s;
 }
 
