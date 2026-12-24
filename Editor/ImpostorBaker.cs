@@ -84,6 +84,7 @@ namespace Farcard.Editor
             if (existing == null && File.Exists(assetPath))
                 throw new InvalidOperationException($"'{assetPath}' exists and is not a Farcard impostor.");
 
+            ActivatePipeline();
             List<Part> parts = CollectParts(source);
             Shape shape = Measure(parts, settings);
             Vector4[] albedo, surface;
@@ -284,6 +285,30 @@ namespace Farcard.Editor
             if (PrefabUtility.IsAnyPrefabInstanceRoot(source) && !PrefabUtility.HasPrefabInstanceAnyOverrides(source, false))
                 source = PrefabUtility.GetCorrespondingObjectFromSource(source);
             return GlobalObjectId.GetGlobalObjectIdSlow(source).ToString();
+        }
+
+        // Unity creates the pipeline when it first renders, which has not happened yet in batch mode.
+        // Until then materials do not show the passes of their URP subshader.
+        static void ActivatePipeline()
+        {
+            if (RenderPipelineManager.currentPipeline != null || GraphicsSettings.currentRenderPipeline == null)
+                return;
+
+            var target = RenderTexture.GetTemporary(16, 16, 24);
+            var holder = new GameObject("Farcard Pipeline Activation") { hideFlags = HideFlags.HideAndDontSave };
+            try
+            {
+                var camera = holder.AddComponent<Camera>();
+                camera.enabled = false;
+                camera.cullingMask = 0;
+                camera.targetTexture = target;
+                camera.Render();
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(holder);
+                RenderTexture.ReleaseTemporary(target);
+            }
         }
 
         static List<Part> CollectParts(GameObject source)
