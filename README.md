@@ -101,4 +101,4 @@ The strips draw 27 to 55% fewer discarded pixels than a flat card. That makes th
 
 ## License
 
-[MIT](LICENSE). The pictures show CC0 models from [Poly Haven](https://polyhaven.com), which are not part of the package.
+[MIT](LICENSE.md). The pictures show CC0 models from [Poly Haven](https://polyhaven.com), which are not part of the package.
