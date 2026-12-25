@@ -68,7 +68,7 @@ Shader "Farcard/Impostor"
 
                 InputData inputData;
                 SurfaceData surfaceData;
-                BuildLightingInputs(s, input.positionCS, inputData, surfaceData);
+                BuildLightingInputs(s, input, inputData, surfaceData);
                 half4 color = UniversalFragmentPBR(inputData, surfaceData);
                 color.rgb = MixFog(color.rgb, inputData.fogCoord);
                 return half4(color.rgb, 1);
@@ -113,7 +113,7 @@ Shader "Farcard/Impostor"
 
                 InputData inputData;
                 SurfaceData surfaceData;
-                BuildLightingInputs(s, input.positionCS, inputData, surfaceData);
+                BuildLightingInputs(s, input, inputData, surfaceData);
                 inputData.positionCS.z = depth;
 
                 BRDFData brdf;

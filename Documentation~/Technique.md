@@ -37,6 +37,7 @@ Strips save pixels and cost vertices, which pays off only for large cards. The c
 - The card stands in front of the object and faces the viewer, or the light in the shadow pass.
 - For every pixel, the shader slides along the view ray until it meets the depth stored in a view. This keeps the three views aligned while they blend.
 - The pixel writes the depth of the surface it found, so impostors intersect the ground and each other correctly. The depth is declared as never nearer than the card (`SV_DepthLessEqual`), which keeps the early depth test working.
+- The vertex shader reads the ambient probe of the object and passes on the light from five directions. Reading the whole probe for every pixel was much slower in scenes with many objects.
 - A view counts less where its search missed the surface or ended in an empty texel, or where another view found something nearer.
 
 ## Material

@@ -57,11 +57,11 @@ GPU time per frame on an RTX 4050 Laptop at 1080p, Forward+, Direct3D 12, for fo
 
 | Objects | Mesh with Unity Mesh LODs | Farcard |
 | --- | ---: | ---: |
-| 1,000 | 23.6 ms | 1.4 ms |
-| 10,000 | 30.9 ms | 2.2 ms |
-| 100,000 | 41.0 ms | 3.8 ms |
+| 1,000 | 23.6 ms | 1.2 ms |
+| 10,000 | 30.9 ms | 1.8 ms |
+| 100,000 | 41.0 ms | 2.9 ms |
 
-Expect less with lighter models. One tree with 3.9 million triangles causes most of the mesh time. The smallest gain was 2.3 ms to 1.3 ms, for 10,000 slim trees.
+Expect less with lighter models. One tree with 3.9 million triangles causes most of the mesh time. The smallest gain was 2.3 ms to 1.1 ms, for 10,000 slim trees.
 
 The strips draw 27 to 55% fewer discarded pixels than a flat card. That makes the frame up to 13% cheaper for impostors taller than about 80 pixels and costs more than it saves below 40, so small impostors switch to a flat card on their own.
 

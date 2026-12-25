@@ -54,9 +54,9 @@ struct Varyings
     float3 cardOS : TEXCOORD0;                      // relative to the object center
     float2 texel : TEXCOORD1;                       // card position in tile texels, for mip selection
     nointerpolation float4 viewerOS : TEXCOORD2;    // xyz: viewer position, or direction when w is 0
-    nointerpolation float4 cells : TEXCOORD3;       // first and second view
-    nointerpolation float4 weights : TEXCOORD4;     // blend weights, strip index
-    nointerpolation float2 lastCell : TEXCOORD5;
+    nointerpolation float3 weights : TEXCOORD3;     // blend weights of the first two views, strip index
+    nointerpolation uint2 cells : TEXCOORD4;        // the three views, see PackCells; ambient light from below
+    nointerpolation uint4 ambient : TEXCOORD5;      // ambient light from the sides and from above, see PackAmbient
     UNITY_VERTEX_INPUT_INSTANCE_ID
     UNITY_VERTEX_OUTPUT_STEREO
 };
@@ -144,6 +144,45 @@ void SortViews(inout float3 a, inout float3 b)
     }
 }
 
+// The three views are corners of one grid square: its position takes 10 + 10 bits, every corner 2 bits.
+uint PackCells(float2 square, float2 a, float2 b, float2 c)
+{
+    uint3 x = (uint3)(float3(a.x, b.x, c.x) - square.x);
+    uint3 y = (uint3)(float3(a.y, b.y, c.y) - square.y);
+    uint3 corners = (x | y << 1) << uint3(20, 22, 24);
+    return (uint)square.x | (uint)square.y << 10 | corners.x | corners.y | corners.z;
+}
+
+float2 UnpackCell(uint cells, uint view)
+{
+    uint corner = cells >> (20 + 2 * view);
+    return float2((cells & 1023) + (corner & 1), (cells >> 10 & 1023) + (corner >> 1 & 1));
+}
+
+// The GPU Resident Drawer keeps the ambient probe of every object in one large buffer. Seven reads from it
+// for every pixel are slow when neighbouring objects are far apart in the buffer. So the vertex shader reads the
+// probe and passes on the light from five directions: three to the sides, above and below.
+static const float3 AmbientSides[3] = { float3(0, 0, 1), float3(0.8660254, 0, -0.5), float3(-0.8660254, 0, -0.5) };
+
+uint PackAmbient(float3 direction)
+{
+    return PackToR11G11B10f(max(SampleSH(direction), 0.0));
+}
+
+// Exact for the constant and linear parts of the probe and for the gradient between ground, horizon and sky.
+float3 UnpackAmbient(uint4 ambient, uint below, float3 normal)
+{
+    float squared = normal.y * normal.y;
+    float3 sides = (1.0 - squared) / 3.0
+        + 2.0 / 3.0 * float3(dot(normal, AmbientSides[0]), dot(normal, AmbientSides[1]), dot(normal, AmbientSides[2]));
+    float3 light = UnpackFromR11G11B10f(ambient.x) * sides.x
+        + UnpackFromR11G11B10f(ambient.y) * sides.y
+        + UnpackFromR11G11B10f(ambient.z) * sides.z
+        + UnpackFromR11G11B10f(ambient.w) * (0.5 * (squared + normal.y))
+        + UnpackFromR11G11B10f(below) * (0.5 * (squared - normal.y));
+    return max(light, 0.0);
+}
+
 // viewer: position relative to the object center (w = 1) or direction towards the viewer (w = 0), object space
 // pixelAngle: size of a pixel at distance 1, or its size when the viewer is a direction
 Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
@@ -176,9 +215,8 @@ Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
     SortViews(a, b);
     SortViews(b, c);
     SortViews(a, b);
-    o.cells = float4(a.xy, b.xy);
-    o.lastCell = c.xy;
-    o.weights = float4(a.z, b.z, c.z, input.corner.z);
+    o.cells.x = PackCells(cell, a.xy, b.xy, c.xy);
+    o.weights = float3(a.z, b.z, input.corner.z);
 
     // Nothing in the bounding cylinder can appear outside this range.
     float2 halfSize = CardHalfSize(d);
@@ -191,7 +229,7 @@ Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
             && (_Grid.w > 0.5 || d.y >= FARCARD_LOWEST_VIEWER);
         if (cut)
         {
-            float2 strip = MergedStrip(LoadStrips(o.cells.xy), LoadStrips(o.cells.zw), LoadStrips(o.lastCell), input.corner.z);
+            float2 strip = MergedStrip(LoadStrips(a.xy), LoadStrips(b.xy), LoadStrips(c.xy), input.corner.z);
             float margin = pixel / halfSize.x;
             columns.x = strip.x <= -1.0 ? -limit : max(strip.x - margin, -limit);
             columns.y = strip.y >= 1.0 ? limit : min(strip.y + margin, limit);
@@ -245,6 +283,8 @@ Varyings CardVertex(Attributes input)
     Varyings o = BuildCard(input, CameraViewer(), CameraPixelAngle());
     UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
     o.positionCS = TransformWorldToHClip(CardToWorld(o.cardOS));
+    o.ambient = uint4(PackAmbient(AmbientSides[0]), PackAmbient(AmbientSides[1]), PackAmbient(AmbientSides[2]), PackAmbient(float3(0, 1, 0)));
+    o.cells.y = PackAmbient(float3(0, -1, 0));
     return o;
 }
 
@@ -306,6 +346,15 @@ ViewSample SampleView(float2 cell, float3 origin, float3 ray, float lod, float s
     return s;
 }
 
+// Same as TransformObjectToWorldNormal, but without reading the inverse matrix from the instance buffer.
+float3 NormalToWorld(float3 normalOS)
+{
+    float3x3 m = (float3x3)GetObjectToWorldMatrix();
+    float3 x = cross(m[1], m[2]);
+    float3 normal = float3(dot(x, normalOS), dot(cross(m[2], m[0]), normalOS), dot(cross(m[0], m[1]), normalOS));
+    return SafeNormalize(dot(m[0], x) < 0.0 ? -normal : normal);
+}
+
 ImpostorSurface TraceImpostor(Varyings input)
 {
     #if defined(LOD_FADE_CROSSFADE)
@@ -321,17 +370,17 @@ ImpostorSurface TraceImpostor(Varyings input)
     float3 o = input.cardOS / _Cylinder.xyx, v = ray / _Cylinder.xyx;
     float start = -dot(o, v) / dot(v, v);
 
-    ViewSample a = SampleView(input.cells.xy, input.cardOS, ray, lod, start, 2);
+    ViewSample a = SampleView(UnpackCell(input.cells.x, 0), input.cardOS, ray, lod, start, 2);
     // Only a view that found the surface gives the next one a better start.
     start = a.albedo.a >= _Cutoff ? a.t : start;
-    ViewSample b = SampleView(input.cells.zw, input.cardOS, ray, lod, start, 2);
+    ViewSample b = SampleView(UnpackCell(input.cells.x, 1), input.cardOS, ray, lod, start, 2);
     start = a.albedo.a < _Cutoff && b.albedo.a >= _Cutoff ? b.t : start;
-    ViewSample c = SampleView(input.lastCell, input.cardOS, ray, lod, start, 2);
+    ViewSample c = SampleView(UnpackCell(input.cells.x, 2), input.cardOS, ray, lod, start, 2);
 
     // A surface on the ray proves that something is there. An empty texel only says that the search ended
     // in the wrong place or that this one point is empty, so it counts less.
     float3 found = float3(a.albedo.a, b.albedo.a, c.albedo.a);
-    float3 w = input.weights.xyz * float3(a.confidence, b.confidence, c.confidence) * lerp(FARCARD_EMPTY_WEIGHT, 1.0, found);
+    float3 w = float3(input.weights.xy, 1.0 - input.weights.x - input.weights.y) * float3(a.confidence, b.confidence, c.confidence) * lerp(FARCARD_EMPTY_WEIGHT, 1.0, found);
     w /= w.x + w.y + w.z;
     w *= found;
     float coverage = w.x + w.y + w.z;
@@ -349,12 +398,12 @@ ImpostorSurface TraceImpostor(Varyings input)
 
     ImpostorSurface s;
     s.albedo = a.albedo.rgb * w.x + b.albedo.rgb * w.y + c.albedo.rgb * w.z;
-    s.normalWS = TransformObjectToWorldNormal(a.normalOS * w.x + b.normalOS * w.y + c.normalOS * w.z);
+    s.normalWS = NormalToWorld(a.normalOS * w.x + b.normalOS * w.y + c.normalOS * w.z);
     s.smoothness = a.smoothness * w.x + b.smoothness * w.y + c.smoothness * w.z;
     s.positionWS = CardToWorld(input.cardOS + ray * dot(w, t));
     #if defined(_SHOW_STRIPS)
         // Strips are tinted, and pixels that would be discarded are red.
-        s.albedo = lerp(s.albedo, HsvToRgb(float3((input.weights.w + 1.0) / 9.0, 0.7, 0.9)), 0.5);
+        s.albedo = lerp(s.albedo, HsvToRgb(float3((input.weights.z + 1.0) / 9.0, 0.7, 0.9)), 0.5);
         if (coverage < _Cutoff)
         {
             s.albedo = float3(1, 0, 0);
@@ -375,16 +424,16 @@ float ConservativeDepth(float4 positionCS, float cardDepth)
     #endif
 }
 
-void BuildLightingInputs(ImpostorSurface s, float4 positionCS, out InputData inputData, out SurfaceData surfaceData)
+void BuildLightingInputs(ImpostorSurface s, Varyings input, out InputData inputData, out SurfaceData surfaceData)
 {
     inputData = (InputData)0;
     inputData.positionWS = s.positionWS;
-    inputData.positionCS = positionCS;
+    inputData.positionCS = input.positionCS;
     inputData.normalWS = s.normalWS;
     inputData.viewDirectionWS = GetWorldSpaceNormalizeViewDir(s.positionWS);
-    inputData.normalizedScreenSpaceUV = GetNormalizedScreenSpaceUV(positionCS);
+    inputData.normalizedScreenSpaceUV = GetNormalizedScreenSpaceUV(input.positionCS);
     inputData.shadowMask = half4(1, 1, 1, 1);
-    inputData.bakedGI = SampleSH(s.normalWS);
+    inputData.bakedGI = UnpackAmbient(input.ambient, input.cells.y, s.normalWS);
     #if defined(MAIN_LIGHT_CALCULATE_SHADOWS)
         inputData.shadowCoord = TransformWorldToShadowCoord(s.positionWS);
     #endif
