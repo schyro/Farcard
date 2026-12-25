@@ -204,7 +204,8 @@ Varyings BuildCard(Attributes input, float4 viewer, float pixelAngle)
         pixel *= viewerDistance;
     }
 
-    float2 g = OctahedralEncode(d) * (_Grid.x - 1.0);
+    // Viewers below the horizon of a half sphere are exactly on the edge, where rounding could leave the grid.
+    float2 g = saturate(OctahedralEncode(d)) * (_Grid.x - 1.0);
     float2 cell = min(floor(g), _Grid.x - 2.0);
     float2 f = g - cell;
     float3 a = float3(cell, 1.0 - max(f.x, f.y));
