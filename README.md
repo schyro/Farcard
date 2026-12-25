@@ -20,7 +20,7 @@ Requires Unity 6000.3 or newer and URP 17.3.
 In **Window > Package Management > Package Manager**, choose **+ > Install package from git URL** and enter:
 
 ```
-https://github.com/schyro/unity-octahedral-impostors.git
+https://github.com/schyro/Farcard.git
 ```
 
 ## Use
